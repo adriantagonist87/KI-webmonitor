@@ -1,5 +1,6 @@
-Release: 1.5.20
-Stand: 2026-11-22
+Release: 1.5.21
+Stand: 2026-12-05
+1.5.21: Codeberg-Releases, DKE-Nummernfilter, übersichtliche Wochenberichte, Modellsuche und Dokumentvergleich mit Seitenbelegen.
 1.5.20: Konkrete Änderungsmeldungen für Normen, Dokumente, Artikel und GitHub-Releases sowie kompakte Telegram- und Verteilerberichte.
 1.5.19: Geschützter Zugangsdaten-Transfer, Wartungsseite, SMTP-Zeitpläne und Browser-Makros.
 1.5.18: Globaler Prüfverlauf mit Vorschau und speicherschonender Export großer Archive.

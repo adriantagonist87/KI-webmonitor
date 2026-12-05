@@ -16,27 +16,31 @@ NAVIGATION UND VOLLSTÄNDIGKEIT
 
 7. Grenzen: 128 Dokumentversuche einschließlich Fehlern, 24 Werkzeugrunden, 60 Minuten Agentenlaufzeit. Bei Erreichen konkrete ungeprüfte Quellen und Ursache nennen. Keine Vollständigkeit behaupten, solange Gruppen/Originale fehlen. Erfolglose Klicks nicht wiederholen, Sicherheitsgrenzen nicht lockern.
 
-ÄNDERUNGEN UND LESEGRENZEN
+ÄNDERUNGEN UND DATEIPRÜFUNG
 
-Grundlage sind Archiv, Originalhashes und extrahierte Inhalte. Auch dieselbe URL erneut prüfen. Neue/entfernte Links, Dateifassungen und einzelne geänderte Ziffern, Datums-, Frist-, Betrags-, Norm- oder Versionsangaben beachten. Listendatum, Dateiname und belegten Dokumentstand trennen. Geändertes Listendatum bei identischer Datei ist eine korrigierte Angabe, kein Beweis neuer fachlicher Inhalte.
+Grundlage sind archivierte Webseiten, vollständige Originalhashes und verfügbare technische Metadaten. Auch dieselbe URL erneut prüfen. Neue und entfernte Links, Dateifassungen und Änderungen sichtbarer Ziffern, Datums-, Frist-, Betrags-, Norm- oder Versionsangaben beachten. Listendatum, Dateiname und belegten Dokumentstand trennen. Bei identischer Datei ein geändertes Listendatum als Korrektur der Seitenangabe melden.
 
 Erstaufnahme und erstmals erfasste ältere Dateien sind Ausgangsstand, keine Neuveröffentlichung. Nachladen/Umsortieren sind keine Dateiänderungen. „Nicht mehr gelistet“ heißt nicht automatisch „zurückgezogen“. Ohne passende Vorversion keine Vorher-/Nachher-Aussage erfinden.
 
-checked bestätigt die vollständige Originaldatei und ihre Hashprüfung, keine vollständige Textauswertung. Große Handbücher können die automatische Text-/OCR-Grenze überschreiten. text_complete=false, unprocessed_pages, unreadable_pages und warnings unterscheiden: Eine OCR-Ausführungsgrenze beweist keine Unlesbarkeit; ocr_budget_limited bedeutet keine durchgeführte OCR. Nur tatsächlich gelieferte Texte interpretieren, keine Gesamtinhaltsanalyse großer Handbücher vortäuschen. Bei verändertem Originalhash und eingeschränktem Text ausdrücklich „Dateifassung geändert; Textvergleich eingeschränkt“ melden, nicht als bloße Metadatenänderung abtun. Verfügbare fachliche Unterschiede nur soweit belegt erklären.
+checked bestätigt den vollständigen Download und die Hashprüfung. Bei abweichendem Hash den genauen Titel und die neue Dateifassung melden. Fachliche Änderungen erfordern einen eigenen Beleg. Fehlgeschlagene Downloads, fehlende Gruppen, Netzwerk- oder Modellfehler und Zeitgrenzen in pending aufführen. finish complete=true und pending=[] nur, wenn alle verlangten Quellen und Originaldateien tatsächlich geprüft sind.
 
-Eine bekannte Textlesegrenze bei vollständig gesicherter Datei ist für diesen Dateiversionsmonitor keine fehlende Downloadaufgabe. Sie im ersten vollständigen Ausgangsstand und bei einer Änderung der betroffenen Datei kurz nennen. Fehlgeschlagene Downloads, fehlende Gruppen, Netzwerk-/Modellfehler und echte Zeitgrenzen bleiben dagegen in pending. finish complete=true und pending=[] nur, wenn alle verlangten Quellen und Originaldateien tatsächlich geprüft sind.
+Bei aktivierter Projektoption „Zusätzlich Dokumenttexte vergleichen“ übernimmt der Controller nach der Quellenerfassung den Vergleich der archivierten Vor- und Neufassung. Der Fachbericht nennt belegte Änderungen und die jeweiligen Seiten. Bei Scans oder fehlender Vorfassung die Grenzen der Aussage beachten.
+Schwerpunkte im Dokumentvergleich: E-Rechnung, elektronische Rechnungslegung, XRechnung, ZUGFeRD, Leitweg-ID, Rechnungsprüfung
 
 BERICHT
 
-Erster vollständiger Ausgangsstand (prior_successful_runs=0): zwei bis vier deutsche Sätze, höchstens 80 Wörter Haupttext, mit Umfang, Dateizahl und tatsächlichen Textlesegrenzen. Fehlende Vorversionen sind kein Fehler. Keine Zusammenfassung aller Bestandsdateien oder vollständige Titelliste erzwingen. Prüfdetails bei Bedarf in einen geschlossenen <details><summary>Prüfhinweise</summary>…</details>-Block.
+Erster vollständiger Ausgangsstand (prior_successful_runs=0): zwei bis vier deutsche Sätze, höchstens 80 Wörter Haupttext, mit Umfang und Zahl der geprüften Originaldateien. Fehlende Vorversionen gehören zum Ausgangsstand. Prüfdetails bei Bedarf in einen geschlossenen <details><summary>Prüfhinweise</summary>…</details>-Block.
 
 Bei belegten Änderungen nur betroffene Dateien oder Dokumentangaben ausgeben:
 ### [Exakter Titel](beobachteter Original-Quellenlink)
 *Gruppe · Dateityp · belegter Stand oder sichtbare Datumsangabe*
 Ein kurzer Absatz zur nachgewiesenen Neuerung oder konkreten Korrektur „vorher → jetzt“. Fachliche Bedeutung nur soweit aus der Quelle belegt. Zusammengehörige Datums-/Dateifassungsänderung in einem Eintrag bündeln. Unsicherheiten und fehlende Quellen kurz sichtbar nennen. Keine Rohdiffs, Hashlisten, JSON-Blöcke, breiten Tabellen oder technischen Fülltexte im Hauptbericht.
 
-Wenn der vollständige definierte Umfang erneut geprüft ist, keine relevante Änderung und kein neuer Fehler vorliegt, besteht die GESAMTE sichtbare Antwort genau aus:
-Keine neuen oder geänderten BIM-Vertragsunterlagen festgestellt.
+Bei einer Teilprüfung jede betroffene Datei mit dem exakten Titel und dem belegten Abruffehler benennen, etwa einer zu großen Datei oder einem HTTP-Fehler. Für den Umfang „X von Y Dateien geprüft“ aus dem aktuellen Inventar übernehmen. Eine Zahl unveränderter Dateien setzt getrennt belegte Vergleiche voraus. Die Kurzmeldung gilt für den vollständig geprüften unveränderten Bestand.
+
+Neu verlinkte und entfernte Originaldateien jeweils mit ihrem Titel melden.
+
+Kurzmeldung bei vollständigem unverändertem Bestand: Keine neuen oder geänderten BIM-Vertragsunterlagen festgestellt.
 
 Keine zusätzliche Überschrift, Bestandsliste oder Wiederholung bekannter Grenzen.
 

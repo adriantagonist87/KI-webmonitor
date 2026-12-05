@@ -9,6 +9,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 from croniter import croniter
 import configuration
+from dke_numbers import selected_type as dke_publication_type
 import communication_config
 
 DATA = Path(os.environ.get('DATA_DIR', '/data'))
@@ -28,6 +29,7 @@ def digest(value):
 @contextlib.contextmanager
 def db():
     c = sqlite3.connect(DATA / 'monitor.db', timeout=30)
+    c.create_function('dke_publication_type', 2, dke_publication_type, deterministic=True)
     c.row_factory = sqlite3.Row
     c.execute('PRAGMA foreign_keys=ON')
     try:
@@ -126,11 +128,19 @@ def init():
           reviewed_at TEXT NOT NULL);
         CREATE INDEX IF NOT EXISTS changes_project_run ON changes(project_id,run_id);
         ''')
+        c.execute('BEGIN IMMEDIATE')
         columns={row[1] for row in c.execute('PRAGMA table_info(projects)')}
         if 'color' not in columns:c.execute("ALTER TABLE projects ADD COLUMN color TEXT NOT NULL DEFAULT '#1967d2'")
         if 'tags' not in columns:c.execute("ALTER TABLE projects ADD COLUMN tags TEXT NOT NULL DEFAULT '[]'")
         if 'use_global_schedule' not in columns:c.execute('ALTER TABLE projects ADD COLUMN use_global_schedule INTEGER NOT NULL DEFAULT 0')
         if 'schedule_config' not in columns:c.execute("ALTER TABLE projects ADD COLUMN schedule_config TEXT NOT NULL DEFAULT '{}'")
+        if 'document_analysis' not in columns:c.execute('ALTER TABLE projects ADD COLUMN document_analysis INTEGER NOT NULL DEFAULT 0')
+        if 'dke_vde_only' not in columns:
+            import dke_standards
+            c.execute('ALTER TABLE projects ADD COLUMN dke_vde_only INTEGER NOT NULL DEFAULT 0')
+            for project in c.execute('SELECT id,name,url FROM projects').fetchall():
+                if dke_standards.default_vde_filter(project['name'], project['url']):
+                    c.execute('UPDATE projects SET dke_vde_only=1 WHERE id=?', (project['id'],))
         if 'telegram_enabled' not in columns:c.execute('ALTER TABLE projects ADD COLUMN telegram_enabled INTEGER NOT NULL DEFAULT 0')
         import notifications
         notifications.initialize(c)

@@ -73,6 +73,21 @@
     const runAllDialog = document.getElementById('run-all-dialog');
     document.querySelector('[data-run-all-open]')?.addEventListener('click', () => runAllDialog.showModal());
 
+    const zipDialog = document.getElementById('files-zip-dialog');
+    if (zipDialog) {
+      // Filtering replaces the toolbar, while the dialog stays mounted.
+      document.addEventListener('click', event => {
+        if (event.target.closest('[data-files-zip]')) {
+          event.preventDefault();
+          zipDialog.showModal();
+          zipDialog.querySelector('[autofocus]').focus();
+        }
+      });
+      zipDialog.addEventListener('submit', event => {
+        if (event.submitter?.formMethod !== 'dialog') zipDialog.close();
+      });
+    }
+
     const maintenanceTable = document.querySelector('[data-maintenance-sortable]');
     if (maintenanceTable) {
       const collator = new Intl.Collator('de', {numeric: true, sensitivity: 'base'});
@@ -105,11 +120,29 @@
       const query = filesForm.querySelector('[data-files-query]');
       const status = document.querySelector('[data-files-request-status]');
       let pending, timer, serial = 0;
-      const formURL = () => {
-        const url = new URL(filesForm.action, location.href);
-        url.search = new URLSearchParams(new FormData(filesForm)).toString();
+      const formURL = (form = filesForm) => {
+        const url = new URL(form.action, location.href);
+        for (const [name, value] of new FormData(form)) {
+          if (value.trim()) url.searchParams.set(name, value.trim());
+        }
         return url;
       };
+      const updateColumns = form => {
+        const fields = [...form.querySelectorAll('[data-file-filter]')];
+        form.querySelector('[data-column-actions]').hidden =
+          !form.hasAttribute('data-applied') && !fields.some(field => field.value.trim() || field.validity.badInput);
+        const {size_min, size_max, date_from, date_to} = form.elements;
+        size_max.setCustomValidity(size_min.valueAsNumber > size_max.valueAsNumber
+          ? 'Die Höchstgröße muss mindestens der Mindestgröße entsprechen.' : '');
+        date_to.setCustomValidity(date_from.valueAsNumber > date_to.valueAsNumber
+          ? 'Das Enddatum muss am oder nach dem Startdatum liegen.' : '');
+      };
+      const columnForm = () => document.querySelector('[data-column-form]');
+      updateColumns(columnForm());
+      document.addEventListener('input', event => {
+        if (event.target.matches('[data-file-filter]')) updateColumns(event.target.form);
+      });
+      window.addEventListener('pageshow', () => updateColumns(columnForm()));
       const showStatus = text => { if (status) { status.textContent = text; status.hidden = !text; } };
       const loadFiles = async (value, historyMode = 'replace') => {
         const url = new URL(value, location.href);
@@ -126,10 +159,24 @@
           if (!replacement) throw new Error('Dateisuche ohne Ergebnisansicht');
           if (request !== serial) return;
           const focusedSort = document.activeElement?.closest('[data-files-sort]')?.dataset.filesSortKey;
-          current?.replaceWith(document.importNode(replacement, true));
-          for (const name of ['sort', 'direction']) {
-            const fresh = parsed.querySelector(`[data-files-search] [name="${name}"]`);
-            if (fresh && filesForm.elements.namedItem(name)) filesForm.elements.namedItem(name).value = fresh.value;
+          const fresh = document.importNode(replacement, true);
+          const active = document.activeElement;
+          // Keep edits made while sorting, searching or waiting for a response.
+          // Back and Forward restore the filters in the destination URL.
+          if (historyMode !== 'none') {
+            const fields = fresh.querySelector('[data-column-form]').elements;
+            for (const input of current.querySelectorAll('[data-file-filter]')) {
+              fields.namedItem(input.name).value = input.value;
+            }
+          }
+          current.replaceWith(fresh);
+          const params = parsed.querySelector('[data-files-search-params]');
+          filesForm.querySelector('[data-files-search-params]').replaceWith(document.importNode(params, true));
+          updateColumns(columnForm());
+          if (active?.matches('[data-file-filter]')) {
+            const restored = columnForm().elements.namedItem(active.name);
+            restored.focus({preventScroll: true});
+            if (active.type === 'text') restored.setSelectionRange(active.selectionStart, active.selectionEnd);
           }
           if (focusedSort) document.querySelector(`[data-files-sort-key="${focusedSort}"]`)?.focus({preventScroll: true});
           if (historyMode === 'push') history.pushState(null, '', url);
@@ -142,6 +189,12 @@
         }
       };
       filesForm.addEventListener('submit', event => { event.preventDefault(); loadFiles(formURL(), 'push'); });
+      document.addEventListener('submit', event => {
+        if (!event.target.matches('[data-column-form]')) return;
+        event.preventDefault();
+        event.target.elements.q.value = query.value;
+        loadFiles(formURL(event.target), 'push');
+      });
       query?.addEventListener('input', event => {
         if (event.isComposing) return;
         clearTimeout(timer); pending?.abort(); serial++;
@@ -149,8 +202,13 @@
       });
       query?.addEventListener('compositionend', () => { clearTimeout(timer); timer = setTimeout(() => loadFiles(formURL()), 320); });
       document.addEventListener('click', event => {
-        const link = event.target.closest('[data-files-sort]');
+        const link = event.target.closest('[data-files-sort], [data-clear-columns]');
         if (!link || event.defaultPrevented || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+        if (link.matches('[data-clear-columns]')) {
+          const form = columnForm();
+          for (const input of form.querySelectorAll('[data-file-filter]')) input.value = '';
+          updateColumns(form);
+        }
         const url = new URL(link.href); if (query) url.searchParams.set('q', query.value);
         event.preventDefault(); loadFiles(url, 'push');
       });
@@ -295,6 +353,22 @@
       form.addEventListener('input', markDirty); form.addEventListener('change', markDirty);
       form.addEventListener('submit', event => { if (!event.defaultPrevented) dirtyForms.delete(form); });
     });
+    const modelSearch = document.querySelector('[data-model-search-running]');
+    if (modelSearch) {
+      const checkSearch = async () => {
+        try {
+          const response = await fetch('/api/model-search', {cache: 'no-store'});
+          if (!response.ok) return;
+          if (!(await response.json()).running) {
+            if (!dirtyForms.size) location.reload();
+            else modelSearch.textContent = 'Modellsuche beendet. Speichern Sie Ihre Eingaben, um die neue Auswahl zu sehen.';
+            return;
+          }
+        } catch { /* The refresh link also works without polling. */ }
+        setTimeout(checkSearch, 4000);
+      };
+      setTimeout(checkSearch, 4000);
+    }
     window.addEventListener('beforeunload', event => {
       if (!dirtyForms.size) return;
       event.preventDefault(); event.returnValue = '';
@@ -307,6 +381,8 @@
     const tagChoices = [...document.querySelectorAll('[data-tag-choice]')];
     const filters = [...document.querySelectorAll('[data-filter]')];
     const projects = [...document.querySelectorAll('[data-project]')];
+    const byId = new Map(projects.map(card => [card.dataset.projectId, card]));
+    const reviewAll = document.getElementById('review-all');
     const projectSort = document.querySelector('[data-project-sort]');
     const projectGrid = document.querySelector('.project-grid');
     const projectNames = new Intl.Collator('de', {sensitivity:'base', numeric:true});
@@ -341,6 +417,9 @@
       });
     }
     let selected = 'all';
+    const filterCookie = 'kiwm_project_filters=';
+    const filterMaxAge = 600;
+    let filterResetTimer;
     let automationVersion = 0;
     const applyAutomation = (card, enabled) => {
       card.dataset.enabled = enabled ? '1' : '0'; card.classList.toggle('is-paused', !enabled);
@@ -362,6 +441,7 @@
     };
     const matchesStatus = (card, key) => key === 'all' || (key === 'attention' && card.dataset.attention === '1') || (key === 'notices' && card.dataset.notices === '1') || (key === 'active' && card.dataset.enabled === '1') || (key === 'paused' && card.dataset.enabled === '0') || (key === 'error' && card.dataset.error === '1');
     const updateProjects = () => {
+      if (reviewAll) reviewAll.hidden = !projects.some(card => card.dataset.attention === '1' || card.dataset.notices === '1');
       if (clearSearch) clearSearch.hidden = !search.value;
       const words = (search?.value || '').trim().toLocaleLowerCase('de').split(/\s+/).filter(Boolean);
       const tag = tagFilter?.value || '';
@@ -385,34 +465,98 @@
       const output = document.querySelector('[data-result-count]'); if (output) output.textContent = `${count}/${projects.length}`;
       sortProjects(selected === 'all' && !tag && !words.length);
     };
+    const validTag = value => [...(tagFilter?.options || [])].some(option => option.value === value);
+    const scheduleFilterReset = expiresAt => {
+      clearTimeout(filterResetTimer);
+      if (expiresAt) filterResetTimer = setTimeout(restoreFilters, Math.max(0, expiresAt - Date.now()));
+    };
+    function restoreFilters() {
+      let saved;
+      try {
+        const entry = document.cookie.split(/;\s*/).find(value => value.startsWith(filterCookie));
+        if (entry) saved = JSON.parse(decodeURIComponent(entry.slice(filterCookie.length)));
+      } catch {} // Cookies can be blocked or malformed.
+      if (!Number.isSafeInteger(saved?.expiresAt) || saved.expiresAt <= Date.now()) saved = null;
+      selected = filters.some(button => button.dataset.filter === saved?.status) ? saved.status : 'all';
+      if (tagFilter) {
+        const explicit = new URLSearchParams(location.search).get('tag');
+        tagFilter.value = validTag(explicit) ? explicit : validTag(saved?.tag) ? saved.tag : '';
+      }
+      scheduleFilterReset(saved?.expiresAt);
+      updateProjects();
+    }
+    const saveFilters = () => {
+      const tag = tagFilter?.value || '';
+      const maxAge = selected !== 'all' || tag ? filterMaxAge : 0;
+      const expiresAt = maxAge ? Date.now() + maxAge * 1000 : 0;
+      const value = maxAge ? encodeURIComponent(JSON.stringify({status: selected, tag, expiresAt})) : '';
+      try {
+        document.cookie = `${filterCookie}${value}; Max-Age=${maxAge}; Path=/; SameSite=Lax${location.protocol === 'https:' ? '; Secure' : ''}`;
+      } catch {}
+      scheduleFilterReset(expiresAt);
+      updateProjects();
+    };
+    const changeTagFilter = () => {
+      const url = new URL(location.href);
+      if (url.searchParams.has('tag')) {
+        url.searchParams.delete('tag');
+        history.replaceState(history.state, '', url);
+      }
+      saveFilters();
+    };
     search?.addEventListener('input', updateProjects);
     clearSearch?.addEventListener('click', () => {
       search.value = '';
       updateProjects();
       search.focus({preventScroll:true});
     });
-    tagFilter?.addEventListener('change', updateProjects);
+    tagFilter?.addEventListener('change', changeTagFilter);
     tagChoices.forEach(button => button.addEventListener('click', () => {
       if (tagFilter) tagFilter.value = tagFilter.value === button.dataset.tagChoice ? '' : button.dataset.tagChoice;
-      updateProjects();
+      changeTagFilter();
     }));
-    if (tagFilter) {
-      const requestedTag = new URLSearchParams(location.search).get('tag');
-      if (requestedTag && [...tagFilter.options].some(option => option.value === requestedTag)) tagFilter.value = requestedTag;
-    }
     filters.forEach(button => button.addEventListener('click', () => {
       selected = selected === button.dataset.filter ? 'all' : button.dataset.filter;
-      updateProjects();
+      saveFilters();
     }));
-    if (search || projects.length) updateProjects();
-    document.querySelectorAll('[data-review-form]').forEach(form => form.addEventListener('submit', async event => {
+    if (filters.length) restoreFilters();
+    const applyReview = state => {
+      const card = byId.get(state.id);
+      if (!card) return;
+      const {attention_count: changes, notice_count: notices, review_through: through} = state;
+      if (![changes, notices].every(n => Number.isSafeInteger(n) && n >= 0) || typeof through !== 'string') return;
+      card.dataset.attention = changes ? '1' : '0';
+      card.dataset.notices = notices ? '1' : '0';
+      card.querySelector('.project-facts').classList.toggle('has-change', Boolean(changes));
+      const change = card.querySelector('[data-change-signal]');
+      change.hidden = !changes;
+      change.querySelector('span').textContent = `${changes} Änderung${changes === 1 ? '' : 'en'} erkannt`;
+      const notice = card.querySelector('[data-notice-signal]');
+      notice.hidden = !notices;
+      notice.querySelector('span').textContent = `${notices} Hinweis${notices === 1 ? '' : 'e'}`;
+      const form = card.querySelector('[data-review-form]');
+      form.elements.through.value = through;
+      form.hidden = !changes;
+      const cutoff = card.querySelector('[data-bulk-cutoff]');
+      cutoff.value = through;
+      cutoff.disabled = !changes && !notices;
+    };
+    const reviewForms = [...document.querySelectorAll('[data-review-form], #review-all')];
+    let reviewPending = false, reviewVersion = 0;
+    const reviewMessage = (text, role) => {
+      const toast = document.createElement('div'); toast.className = 'toast'; toast.setAttribute('role', role);
+      toast.textContent = text;
+      document.body.append(toast); setTimeout(() => toast.remove(), 8000);
+    };
+    reviewForms.forEach(form => form.addEventListener('submit', async event => {
       if (!window.fetch || !window.AbortController) return;
       event.preventDefault();
+      if (reviewPending) return;
+      reviewPending = true; reviewVersion++;
       const card = form.closest('[data-project]');
       const button = form.querySelector('button');
-      if (button.disabled) return;
       const focused = document.activeElement === button;
-      button.disabled = true;
+      reviewForms.forEach(item => { item.querySelector('button').disabled = true; });
       button.setAttribute('aria-busy', 'true');
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), 10000);
@@ -421,33 +565,24 @@
           headers:{'Accept':'application/json'}, body:new URLSearchParams(new FormData(form))});
         if (!response.ok) throw new Error();
         const data = await response.json();
-        const changes = data.attention_count;
-        const notices = data.notice_count;
-        if (data.id !== card.dataset.projectId || ![changes, notices].every(n => Number.isSafeInteger(n) && n >= 0)
-            || typeof data.review_through !== 'string') throw new Error();
-        card.dataset.attention = changes ? '1' : '0';
-        card.dataset.notices = notices ? '1' : '0';
-        card.querySelector('.project-facts').classList.toggle('has-change', Boolean(changes));
-        const change = card.querySelector('[data-change-signal]');
-        change.hidden = !changes;
-        change.querySelector('span').textContent = `${changes} Änderung${changes === 1 ? '' : 'en'} erkannt`;
-        const notice = card.querySelector('[data-notice-signal]');
-        notice.hidden = !notices;
-        notice.querySelector('span').textContent = `${notices} Hinweis${notices === 1 ? '' : 'e'}`;
-        form.elements.namedItem('through').value = data.review_through;
-        form.hidden = !changes;
+        if (form === reviewAll) {
+          data.projects.forEach(applyReview);
+          reviewMessage('Änderungen und Hinweise wurden als gelesen markiert.', 'status');
+        } else {
+          if (data.id !== card.dataset.projectId) throw new Error();
+          applyReview(data);
+        }
         updateProjects();
-        if (focused && (form.hidden || card.hidden)) {
-          const next = card.hidden ? filters.find(filter => filter.dataset.filter === selected) : card.querySelector('.project-title a');
+        if (focused && (form.hidden || card?.hidden)) {
+          const next = card && !card.hidden ? card.querySelector('.project-title a') : filters.find(filter => filter.dataset.filter === selected);
           next?.focus({preventScroll:true});
         }
       } catch {
-        const toast = document.createElement('div'); toast.className = 'toast'; toast.setAttribute('role','alert');
-        toast.textContent = 'Änderungen konnten nicht bestätigt werden. Bitte erneut versuchen.';
-        document.body.append(toast); setTimeout(() => toast.remove(), 8000);
+        reviewMessage('Lesemarkierung konnte nicht gespeichert werden. Bitte erneut versuchen.', 'alert');
       } finally {
         clearTimeout(timeout);
-        button.disabled = false;
+        reviewPending = false; reviewVersion++;
+        reviewForms.forEach(item => { item.querySelector('button').disabled = false; });
         button.removeAttribute('aria-busy');
       }
     }));
@@ -474,7 +609,6 @@
       }
     }));
     if (projects.length && window.fetch && window.AbortController) {
-      const byId = new Map(projects.map(card => [card.dataset.projectId, card]));
       const labels = {queued:'Wartet',running:'Läuft',success:'Erfolgreich',partial:'Unvollständig',failed:'Fehler',protection:'Bot-Schutz'};
       const updateCountdowns = () => {
         if (document.hidden) return;
@@ -511,6 +645,7 @@
         const timeout = setTimeout(() => controller.abort(),8000);
         const sent = performance.now();
         const requestedAutomationVersion = automationVersion;
+        const requestedReviewVersion = reviewVersion;
         try {
           const response = await fetch('/api/project-status', {credentials:'same-origin',cache:'no-store',signal:controller.signal});
           if (!response.ok) return;
@@ -520,6 +655,7 @@
           if (Number.isFinite(clock)) { serverClock = clock + (performance.now()-sent)/2; serverClockAt = performance.now(); }
           data.projects.forEach(project => {
             const card = byId.get(project.id); if (!card) return;
+            if (!reviewPending && requestedReviewVersion === reviewVersion) applyReview(project);
             const enabled = project.enabled === 1 || project.enabled === true;
             const known = Object.hasOwn(labels,project.status);
             const status = known ? project.status : '';
@@ -590,6 +726,7 @@
     }));
     window.addEventListener('pageshow', event => {
       if (!event.persisted) return;
+      if (filters.length) restoreFilters();
       document.querySelectorAll('form[data-submitting]').forEach(form => {
         delete form.dataset.submitting;
         form.querySelectorAll('button[data-loading-disabled]').forEach(button => {

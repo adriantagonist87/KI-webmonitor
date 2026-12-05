@@ -88,6 +88,39 @@ class GitHubReleaseChecks(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([r['tag'] for r in releases], ['v1.0.0', 'v0.9.0'])
         self.assertEqual([u.host for u in requests], ['api.github.com', 'api.github.com'])
 
+    async def test_codeberg_release_lifecycle(self):
+        url = 'https://codeberg.org/bookstack/bookstack/releases'
+        self.assertEqual(github.repository(url), ('bookstack', 'bookstack'))
+        self.assertIsNone(github.repository(url.replace('codeberg.org', 'codeberg.org.example')))
+        store.execute('UPDATE projects SET url=?,domains=? WHERE id=?', (url, 'codeberg.org', 'github'))
+        project = store.one('SELECT * FROM projects WHERE id=?', ('github',))
+        first_page = [record('v1'), record('v2-rc.1', prerelease=True)]
+        def reply(request):
+            self.assertEqual(request.url.host, 'codeberg.org')
+            self.assertEqual(request.url.path, '/api/v1/repos/bookstack/bookstack/releases')
+            self.assertEqual(request.url.params['limit'], '50')
+            if request.url.params['page'] == '1':
+                return httpx.Response(200, json=first_page, headers={'Link':'<https://elsewhere.test/next>; rel="next"'})
+            self.assertEqual(request.url.params['page'], '2')
+            return httpx.Response(200, json=[record('v0'), record('v3', draft=True)])
+        for expected_changes in (0, 1, 1):
+            rid = store.enqueue('github')
+            client = httpx.AsyncClient(transport=httpx.MockTransport(reply))
+            with patch.object(github.httpx, 'AsyncClient', return_value=client), \
+                    patch.object(engine.project_icons, 'refresh', new=AsyncMock()), \
+                    patch.object(github.site_safety, 'wait', new=AsyncMock()):
+                await engine.run_job(project, rid)
+            run = store.one('SELECT status,summary FROM runs WHERE id=?', (rid,))
+            self.assertEqual(run['status'], 'success', run['summary'])
+            changes = store.rows('SELECT url FROM changes')
+            self.assertEqual(len(changes), expected_changes)
+            if expected_changes:
+                self.assertEqual(changes[0]['url'], url + '/tag/v2')
+            else:
+                self.assertIn('Ausgangsstand erfasst', run['summary'])
+                first_page.append(record('v2', body=''))
+        self.assertIn('Keine neue stabile Version erkannt', run['summary'])
+
     async def test_baseline_prereleases_promotion_and_deduplication(self):
         old, candidate, final = record('v1.0.0'), record('v1.1.0', prerelease=True), record('v1.1.0')
         for records in ((old,), (old, candidate, record('v1.2.0-beta.1'))):

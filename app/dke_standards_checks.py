@@ -193,3 +193,132 @@ class DKEChecks(unittest.IsolatedAsyncioTestCase):
             report = email_reports.render(view)
             self.assertIn('Vornorm DIN VDE V 0126-95:2026-11', report['text'])
             self.assertIn('Vornorm DIN CLC IEC/TS 62271-5 (VDE V 0671-5):2026-11', report['html'])
+
+    async def test_vde_filter_migrates_existing_project_and_filters_all_three_periods(self):
+        old = publication('DIN EN 100 (VDE 0010)', '2026-12', '100')
+        unrelated = publication('DIN EN 200', '2026-12', '200')
+        await self.run_project('2026-12', monthly=[old, unrelated], quarter=[old, unrelated])
+        store.execute("UPDATE projects SET name='DKE - VDE Arbeitsergebnisse' WHERE id='dke'")
+        store.execute('ALTER TABLE projects DROP COLUMN dke_vde_only')
+        store.init()
+        self.assertEqual(store.one('SELECT dke_vde_only FROM projects')['dke_vde_only'], 1)
+
+        title_only = {**publication('DIN EN 201', '2027-01', '201'), 'title': 'VDE im Titel', 'committee': 'VDE'}
+        empty = await self.run_project('2027-01', monthly=[title_only], quarter=[title_only], previous=[old, unrelated])
+        self.assertEqual(empty['status'], 'success')
+        self.assertIn('0 Veröffentlichungen', empty['summary'])
+        self.assertNotIn(title_only['number'], empty['summary'])
+        self.assertEqual(store.rows('SELECT * FROM changes'), [])
+        self.assertEqual(store.rows('SELECT * FROM notifications'), [])
+
+        monthly = publication('DIN EN 101 (VdE 0011)', '2027-01', '101')
+        quarterly = publication('DIN VDE 0276-102', '2027-01', '102')
+        recovered = publication('DIN VDE V 0671-103', '2026-12', '103')
+        future = publication('VDE 0104', '2027-02', '104')
+        run = await self.run_project('2027-01', monthly=[monthly, title_only],
+                                     quarter=[monthly, quarterly, title_only, future],
+                                     previous=[old, recovered, unrelated])
+        self.assertEqual(run['status'], 'success')
+        snapshot = store.one('SELECT text,links FROM snapshots WHERE run_id=?', (run['id'],))
+        archive = json.loads(snapshot['text'].removeprefix(dke.INDEX))
+        self.assertEqual(archive['counts'], {'month': 1, 'quarter': 2, 'previous_quarter': 2})
+        self.assertEqual(archive['future_excluded'], 1)
+        self.assertEqual(set(json.loads(snapshot['links'])), {r['url'] for r in (old, monthly, quarterly, recovered)})
+        self.assertEqual({r['number'] for r in archive['publications']}, {r['number'] for r in (old, monthly, quarterly, recovered)})
+        self.assertEqual({row['url'] for row in store.rows('SELECT url FROM changes')},
+                         {r['url'] for r in (monthly, quarterly, recovered)})
+        self.assertIn('1 Veröffentlichung** in den VDE-Reihen', run['summary'])
+        self.assertNotIn(title_only['number'], run['summary'])
+
+    def test_selected_vde_number_and_document_type_in_python_and_sql(self):
+        cases = {
+            'Norm': ['DIN EN 100 (VDE ' + code + '-4)' for code in
+                     ('0022','0185','0108','0276','0660','0833')],
+            'Vornorm': ['DIN VDE V 0120', 'DIN IEC/TS 100 (vde\u00a0v 0671-318)'],
+            None: ['DIN VDE ' + code for code in ('0304','0412','0520','0705','0900','833','08330')]
+                  + ['VDE V 0412', 'VDE-AR-N 4100', 'DIN EN 0833', 'VDE Verlag 0833',
+                     'AVDE 0833', 'E DIN VDE 0833', 'e DIN EN 5 (VDE V 0120)',
+                     'DIN EN 5 (VDE 0833) (Entwurf)', 'DIN VDE 0100 (Draft)']}
+        with store.db() as connection:
+            for kind, names in cases.items():
+                for name in names:
+                    with self.subTest(name=name):
+                        self.assertEqual(dke.selected_type(name), kind)
+                        self.assertEqual(connection.execute('SELECT dke_publication_type(?, NULL)',(name,)).fetchone()[0], kind)
+        self.assertIsNone(dke.selected_type('DIN VDE 0833','Norm-Entwurf'))
+        self.assertEqual(dke.selected_type('DIN VDE 0833','Vornorm'), 'Vornorm')
+
+    async def test_two_sections_and_counts_for_filtered_changes_and_delivery(self):
+        from bs4 import BeautifulSoup
+        from report_render import render_report
+        store.execute("UPDATE projects SET dke_vde_only=1 WHERE id='dke'")
+        await self.run_project('2026-12')
+        norm = publication('DIN EN 100 (VDE 0833-4)', '2026-12', '101')
+        pre = publication('DIN VDE V 0671-5', '2026-12', '102')
+        excluded = publication('DIN EN 100 (VDE 0705)', '2026-12', '103')
+        draft = {**norm, 'number':'E DIN VDE 0108', 'url':excluded['url']}
+        rejected_pre = publication('DIN EN 100 (VDE V 0412)', '2026-12', '104')
+        records=[pre, draft, excluded, norm, rejected_pre]
+        run = await self.run_project('2026-12', monthly=records, quarter=records)
+        self.assertEqual(run['status'], 'success')
+        summary=BeautifulSoup(render_report(run['summary']), 'html.parser')
+        expected=[('Neue gültige Normen',norm), ('Neue gültige Vornormen',pre)]
+        self.assertEqual([h.get_text() for h in summary.select('h3')],[h for h,r in expected])
+        for h,(_,r) in zip(summary.select('h3'),expected):
+            self.assertEqual(h.find_next_sibling('ul').a['href'],r['url'])
+            self.assertEqual(h.find_next_sibling('details').a['href'],r['url'])
+        changes=store.rows('SELECT * FROM changes')
+        self.assertEqual({c['url'] for c in changes},{norm['url'],pre['url']})
+        self.assertEqual(attention.summary('dke')['attention_count'],2)
+        telegram=store.one('SELECT message FROM notifications')['message']
+        model=email_reports.build_model(store.rows('SELECT * FROM projects'), [run], changes, [],run['started'],run['finished'])
+        distribution,_=email_reports.for_distribution(model, {'tag_ids':[], 'project_ids':['dke'],'alias':'QA'})
+        mail=email_reports.render(distribution)
+        for text in [str(summary), telegram, mail['text'], mail['html']]:
+            self.assertLess(text.index(expected[0][0]), text.index(expected[1][0]))
+            for unwanted in (excluded, draft, rejected_pre):
+                self.assertNotIn(unwanted['number'],text)
+        self.assertEqual(len(store.rows('SELECT * FROM notifications')),1)
+        quiet=await self.run_project('2026-12', monthly=[*records,publication('VDE 0520', '2026-12','105')])
+        self.assertNotIn('VDE 0520',quiet['summary'])
+        self.assertEqual(len(store.rows('SELECT * FROM notifications')),1)
+
+    async def test_changing_filter_also_projects_archived_runs_and_findings(self):
+        import project_results
+        from bs4 import BeautifulSoup
+        from fastapi.testclient import TestClient
+        import web
+
+        old = publication('VDE 0100', '2026-12', '101')
+        relevant = publication('DIN EN 102 (VdE V 0666)', '2026-12', '102')
+        excluded = publication('DIN EN 103 (VDE 0705)', '2026-12', '103')
+        quarter_only = publication('VDE 0104', '2026-12', '104')
+        await self.run_project('2026-12', monthly=[old], quarter=[old, quarter_only])
+        run = await self.run_project('2026-12', monthly=[old,relevant,excluded], quarter=[old,relevant,excluded,quarter_only])
+        snapshot = store.one('SELECT * FROM snapshots WHERE run_id=?',(run['id'],))
+        store.execute("UPDATE projects SET dke_vde_only=1 WHERE id='dke'")
+        client = TestClient(web.app)
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy):
+                if legacy:
+                    index = json.loads(snapshot['text'][len(dke.INDEX):])
+                    for key in ('monthly_keys','baseline'):
+                        index.pop(key)
+                    for record in index['publications']:
+                        record.pop('document_type')
+                    store.execute('UPDATE snapshots SET text=? WHERE id=?',(dke.INDEX+json.dumps(index),snapshot['id']))
+                for path in ('/projects/dke','/runs/'+run['id']):
+                    page = BeautifulSoup(client.get(path).content,'html.parser')
+                    self.assertNotIn('DIN EN 103',page.get_text())
+                    report = page.select_one('.card.accent.purple > .report')
+                    self.assertIn('2 Veröffentlichungen',report.get_text())
+                    self.assertIn('Darunter 1 Vornorm',report.get_text())
+                    self.assertEqual([a['href'] for a in report.select('details li a')],[old['url'],relevant['url']])
+                    self.assertEqual([a['href'] for a in report.select(':scope > ul li a')],[relevant['url']])
+                self.assertEqual(attention.summary('dke')['attention_count'],1)
+                self.assertEqual(attention.dashboard_reviews()['dke']['attention_count'],1)
+                self.assertEqual([r['url'] for r,_ in engine.notifications.relevant_changes(run['id'])],[relevant['url']])
+                with store.db() as connection:
+                    self.assertEqual(project_results.project_history(connection,'dke')[1]['finding_count'],1)
+        store.execute("UPDATE projects SET dke_vde_only=0 WHERE id='dke'")
+        self.assertIn('DIN EN 103',client.get('/runs/'+run['id']).text)

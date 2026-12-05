@@ -27,6 +27,7 @@ import site_safety
 import browser_mode
 import navigation_macros
 import distributions
+import dke_standards
 import transfer_credentials
 from functools import wraps
 from project_meta import normalize_color, normalize_tags
@@ -192,6 +193,8 @@ def export_to(destination, history=False, include_secrets=False, *, passphrase=N
                    'project_icons':{p['id']:project_icons.get(p['id']) for p in projects if project_icons.get(p['id'])},
                    'site_auth':site_auth,
                    'distributions':[dict(r) for r in c.execute('SELECT * FROM distributions'+('' if history else ' WHERE deleted_at IS NULL'))],
+                   'document_analysis':{p['id']:p['document_analysis'] for p in projects},
+                   'dke_vde_only':{p['id']:p['dke_vde_only'] for p in projects if dke_standards.matches(p['url'])},
                    'crawl_profiles':{p['id']:site_safety.profile(p['id'],c) for p in projects},
                    'browser_modes':{p['id']:browser_mode.get(p,c) for p in projects},
                    'navigation_macros':{p['id']:navigation_macros.get(p,c) for p in projects},
@@ -336,6 +339,11 @@ def validate(payload):
                 require(isinstance(schedule,dict),'Ungültiger Prüfzeitplan.')
                 if schedule:scheduling.validate(schedule)
             except (ValueError,TypeError):raise Invalid('Ungültiger Prüfzeitplan.') from None
+    analysis = payload.get('document_analysis', {})
+    require(isinstance(analysis,dict) and set(analysis)<=seen and all(type(v) is int and v in (0,1) for v in analysis.values()), 'Ungültige Dokumentanalyse-Einstellung.')
+    filters = payload.get('dke_vde_only', {})
+    require(isinstance(filters, dict) and set(filters) <= {p['id'] for p in projects if dke_standards.matches(p['url'])}
+            and all(type(v) is int and v in (0, 1) for v in filters.values()), 'Ungültiger DKE-Namensfilter.')
     profiles=payload.get('crawl_profiles',{})
     modes=payload.get('browser_modes',{})
     macros=payload.get('navigation_macros',{})
@@ -596,6 +604,9 @@ def import_package(path,payload,apply_settings=True,apply_secrets=False,activate
                 data=dict(p);data['enabled']=data['enabled'] if activate else 0
                 if payload['version']<3:data.update(use_global_schedule=0,schedule_config='{}')
                 if payload['version']<7:data['telegram_enabled']=0
+                data['document_analysis']=payload.get('document_analysis',{}).get(p['id'],0)
+                data['dke_vde_only'] = payload.get('dke_vde_only', {}).get(
+                    p['id'], int(dke_standards.default_vde_filter(p['name'], p['url'])))
                 old=c.execute('SELECT * FROM projects WHERE id=?',(p['id'],)).fetchone()
                 # Replacing a project definition supersedes an old pending
                 # task, even when the imported project is activated at once.

@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 import configuration
 import communication_config as config
 import communication_transport as transport
+from document_types import MAX_ORIGINAL_MIB
 import notifications
 import telegram_message
 import store,web,engine,gateway,transfer,retry_jobs
@@ -162,10 +163,38 @@ class Communications(unittest.TestCase):
             offset = entity['offset'] * 2
             return text[offset:offset + entity['length'] * 2].decode('utf-16-le')
         links = {label(e): e['url'] for e in payload['entities'] if e['type'] == 'text_link'}
+        started = store.one('SELECT started FROM runs WHERE id=?', (rid,))['started']
+        day = store.datetime.fromisoformat(started).astimezone(store.TZ).date().isoformat()
+        path = f'/projects/project/runs/{day}/{rid}'
         self.assertEqual(links, {'Quelle öffnen':'https://example.test/',
-                                 'Auswertung im Webmonitor öffnen':'http://192.168.0.10:8765/runs/'+rid})
+                                 'Auswertung im Webmonitor öffnen':'http://192.168.0.10:8765'+path})
+        self.assertEqual(self.client.get(path,follow_redirects=False).headers['location'],'/runs/'+rid)
         self.assertIn('KI-Webmonitor · Testprojekt 🧪', [label(e) for e in payload['entities'] if e['type'] == 'bold'])
         asyncio.run(notifications.dispatch_one());self.assertEqual(len(calls),1)
+
+    def test_missing_telegram_id_shows_only_local_project_day(self):
+        early, late, outside, foreign = [self.run_record(changed=False) for _ in range(4)]
+        store.execute("INSERT INTO projects(id,name,url,prompt,domains,cron,next_due,created) SELECT 'other',name,url,prompt,domains,cron,next_due,created FROM projects WHERE id='project'")
+        store.execute("UPDATE runs SET project_id='other' WHERE id=?",(foreign,))
+        for rid,stamp in [(early,'2026-10-24T22:00:00+00:00'),(late,'2026-10-25T22:59:59+00:00'),
+                          (outside,'2026-10-25T23:00:00+00:00'),(foreign,'2026-10-25T12:00:00+00:00')]:
+            store.execute('UPDATE runs SET started=? WHERE id=?',(stamp,rid))
+        path='/projects/project/runs/2026-10-25/'+foreign
+        soup=BeautifulSoup(self.client.get(path).text,'html.parser')
+        self.assertEqual({a['href'] for a in soup.select('a[href^="/runs/"]')},{'/runs/'+early,'/runs/'+late})
+        self.assertIn('keine Prüfung',self.client.get(path.replace('10-25','10-22')).text)
+
+    def test_confirmed_legacy_link_has_provenance_and_expires_with_report(self):
+        target=self.run_record(changed=False)
+        store.execute('INSERT INTO notification_run_aliases VALUES(?,?)',('lost-id',target))
+        url='/runs/lost-id'
+        page=self.client.get(url)
+        self.assertEqual(page.status_code,200)
+        self.assertIn('zugeordnete Prüfung',page.text)
+        self.assertIn('Die Frist ist jetzt 42 Tage',page.text)
+        self.assertNotIn('zugeordnete Prüfung',self.client.get('/runs/'+target).text)
+        store.execute('DELETE FROM runs WHERE id=?',(target,))
+        self.assertEqual(self.client.get(url).status_code,404)
 
     def test_15_telegram_rate_limit_preserves_retry_after(self):
         real=httpx.Client
@@ -221,6 +250,19 @@ class Communications(unittest.TestCase):
         self.assertNotIn('42 Tage', text)
         self.assertLess(telegram_message.units(text), 400)
 
+    def test_partial_notification_names_failed_file_without_model_summary(self):
+        rid = self.run_record(status='partial',changed=False)
+        url = 'https://example.test/standards.pdf'
+        error = f'Dokument überschreitet {MAX_ORIGINAL_MIB} MiB'
+        store.save_json(store.DATA/'artifacts'/rid/'evidence.json', {'document_check': {'failed': [
+            {'url':url, 'title':'2.4.3 Baufachliche Standards', 'error':error}]}})
+        notifications.queue_run(rid)
+        notice = store.one('SELECT message FROM notifications WHERE run_id=?',(rid,))['message']
+        text, _ = telegram_message.for_delivery(notice)
+        self.assertIn('Prüfung unvollständig',text)
+        self.assertIn(f'Nicht geprüft · 2.4.3 Baufachliche Standards ({error})',text)
+        self.assertNotIn('Die Frist ist jetzt',text)
+
     def test_19c_many_changes_show_three_findings_and_overflow_count(self):
         rid = self.run_record()
         project = store.one('SELECT * FROM projects')
@@ -231,6 +273,21 @@ class Communications(unittest.TestCase):
         self.assertEqual(text.count('• '), 3)
         self.assertIn('+ 2 weitere Änderungen in der Auswertung.', text)
         self.assertNotIn('Neue Ausgabe 4', text)
+
+    def test_partial_transfer_notice_includes_verified_count_and_readable_reason(self):
+        rid = self.run_record(status='partial', changed=False)
+        file = {'url':'https://example.test/werbeanlagen.pdf', 'title':'Anlagen der Außenwerbung'}
+        for error, reason in [('RemoteProtocolError', 'Datei nicht vollständig übertragen'),
+                              ('Datei nach drei Abrufversuchen nicht vollständig übertragen',
+                               'Datei nach drei Abrufversuchen nicht vollständig übertragen')]:
+            with self.subTest(error=error):
+                evidence = {'document_check':{'checked':6, 'found':7, 'failed':[{**file, 'error':error}]}}
+                project = store.one('SELECT * FROM projects')
+                run = store.one('SELECT * FROM runs WHERE id=?', (rid,))
+                text, _ = telegram_message.for_delivery(notifications.message(project, run, [], evidence))
+                self.assertIn('6 von 7 Dateien geprüft.', text)
+                self.assertIn('Nicht geprüft · Anlagen der Außenwerbung (' + reason + ')', text)
+                self.assertNotIn('RemoteProtocolError', text)
 
     def test_19d_removed_vds_title_comes_from_the_matching_archived_card(self):
         rid = self.run_record(status='partial', changed=False)

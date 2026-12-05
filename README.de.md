@@ -50,7 +50,7 @@ Platzhalter. [Portainer und Releases](docs/PORTAINER.md)
 
 | Variable | Standard / Wirkung |
 | --- | --- |
-| `VERSION` | `1.5.20`, gemeinsame Version der fünf Images |
+| `VERSION` | `1.5.21`, gemeinsame Version der fünf Images |
 | `WEB_PORT` | `8765`, geschützter Zugang zur Anwendung |
 | `BROWSER_PORT` | `8766`, geschützter Zugang zum grafischen Brave |
 | `KIWM_OMLX_URL` | Optional: Adresse des lokalen KI-Servers einschließlich Port |
@@ -97,8 +97,9 @@ prüfen. Nach Portänderungen den Tunnel entsprechend anpassen.
    Der Automatik-Button rechts unten pausiert oder aktiviert die Zeitsteuerung.
    Pausierte Projekte lassen sich gelb filtern; wartende automatische Läufe
    entfallen beim Pausieren, laufende und manuelle Prüfungen bleiben erhalten.
-   Änderungsbefunde sind direkt sichtbar; Quellen und technische Details lassen
-   sich aufklappen. [Allgemeine Promptvorlage](docs/PROJEKTE.md) · [Projektprompt-Beispiele](docs/projektprompts/)
+   Unter **Letzte Prüfung** stehen das Ergebnis und das Datum der letzten erkannten Änderung.
+   Die aufklappbare Liste zeigt die noch offenen Meldungen nach Prüfung gruppiert.
+   Mit **Als gesehen bestätigen** quittierst du sie. [Allgemeine Promptvorlage](docs/PROJEKTE.md) · [Projektprompt-Beispiele](docs/projektprompts/)
 
 Eine erste Fassung ist ein Ausgangsstand. Dateien werden vollständig geladen;
 gleiche Bytes gelten als unverändert, andere Bytes als **Datei geändert**.
@@ -109,12 +110,12 @@ HTML-Artikel und sichtbare Webseiteninhalte kann die KI weiterhin auswerten.
 
 ## Prüfungen, Berichte und Speicher
 
-Öffentliche GitHub-Projekte können mit `https://github.com/OWNER/REPO/releases`
-überwacht werden. Der erste Lauf merkt sich vorhandene stabile Versionen als
+Für öffentliche Projekte auf GitHub und Codeberg dient die Release-Seite als Startadresse,
+etwa `https://codeberg.org/bookstack/bookstack/releases`. Der erste Lauf merkt sich vorhandene stabile Versionen als
 Ausgangsstand. Spätere Läufe melden jeden neuen stabilen Versions-Tag einmal.
 Entwürfe und Vorabversionen werden ausgefiltert. Die lokale KI nennt die belegten
 neuen Features. Bei reinen Fehlerkorrekturen steht im Bericht „nur Bugfixes“.
-Beim Eintragen eigener erlaubter Hostnamen sind `github.com` und `api.github.com` erforderlich.
+Für GitHub sind die Hostnamen `github.com` und `api.github.com` erforderlich. Bei Codeberg genügt `codeberg.org`.
 
 Für andere Quellen kann der Projektauftrag eine eigene Meldung für einen vollständig
 geprüften, unveränderten Bestand enthalten. Dafür eine eigene Zeile einfügen,
@@ -125,6 +126,11 @@ Ersterfassung, fehlenden Quellen oder offenen Vergleichen erscheint ein eigener 
 Die [DKE-Arbeitsergebnisse](https://www.dke.de/de/normen-standards/arbeitsergebnisse#aetable)
 werden über die öffentlichen Tabellenfragmente für nationale Normen geprüft.
 Der Monatsabruf wird mit dem aktuellen und dem vorherigen Quartal abgeglichen.
+Für „DKE - VDE Arbeitsergebnisse“ ist der **DKE-Nummernfilter** voreingestellt.
+Er berücksichtigt die VDE-Reihen 00xx, 01xx, 02xx, 06xx und 08xx in der Spalte
+„Schriftstück“, auch bei einer VDE-Nummer in Klammern. Neue Normen stehen vor
+den Vornormen derselben Reihen. Entwürfe entfallen. Der Filter gilt auch für
+die Ansicht früherer Prüfungen und lässt sich unter **Projekt bearbeiten** ändern.
 Normnummer und Ausgabemonat identifizieren eine Ausgabe. Künftige Ausgabemonate
 werden zurückgestellt. Der erste erfolgreiche Lauf erfasst den Ausgangsstand.
 Ausgaben mit `VDE V` in der Bezeichnung werden als **Vornorm** gespeichert und

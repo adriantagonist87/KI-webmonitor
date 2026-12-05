@@ -1,4 +1,5 @@
 """Reader-facing summaries from archived findings for opted-in monitoring tasks."""
+from collections import Counter
 from datetime import datetime
 from html import escape
 import json
@@ -30,6 +31,95 @@ def _file_title(url, files):
         return unquote(urlsplit(url).path.rsplit('/', 1)[-1]) or 'Verlinkte Datei'
     except ValueError:
         return 'Verlinkte Datei'
+
+
+def document_gap_lines(evidence, limit=3):
+    """Name missing originals using the download results, independent of model prose."""
+    inventory = (evidence or {}).get('document_check') or {}
+    files = _documents(evidence or {})
+    missing = {}
+    for row in inventory.get('failed') or []:
+        if isinstance(row, dict) and isinstance(row.get('url'), str) and row['url']:
+            missing[row['url']] = row
+    for url in inventory.get('unverified') or []:
+        if isinstance(url, str) and url:
+            missing.setdefault(url, files.get(url, {}))
+    lines = []
+    for url, row in list(missing.items())[:limit]:
+        title = _source(_file_title(url, {url: row or files.get(url, {})}), url)
+        error = row.get('error')
+        if error == 'RemoteProtocolError':
+            error = 'Datei nicht vollständig übertragen'
+        lines.append('Nicht geprüft · ' + title + (f' ({escape(error)})' if isinstance(error, str) and error else ''))
+    if len(missing) > limit:
+        lines.append(f'Weitere ungeprüfte Dateien in „Quellen & Details“: {len(missing) - limit}.')
+    return lines
+
+
+def document_counts(evidence):
+    """Count each current URL once, including original files with a replacement link."""
+    files = _documents(evidence)
+    if not files:
+        return None
+    relinked = {}
+    for change in evidence.get('changes', []):
+        relinks = email_reports._evidence(change).get('document_relinks') or {}
+        for pair in relinks.get('files', []):
+            url = pair['after']
+            current = files.get(url, {}).get('hashes') or {}
+            if (current.get('id') and current['id'] == pair.get('current_snapshot_id')
+                    and current.get('sha256') and current['sha256'] == pair.get('current_sha256')):
+                status = 'changed' if pair['previous_sha256'] != pair['current_sha256'] else 'unchanged'
+                if relinked.get(url) != 'changed':
+                    relinked[url] = status
+
+    counts = Counter()
+    for url, record in files.items():
+        status = record.get('status')
+        if status != 'checked':
+            counts['html_page' if status == 'html_page' else 'unverified'] += 1
+            continue
+        extraction = record.get('extraction') or {}
+        comparison = extraction.get('comparison_status') if extraction.get('original_sha256_verified') else None
+        comparison = relinked.get(url, comparison)
+        counts[comparison if comparison in ('changed', 'unchanged', 'baseline') else 'unknown'] += 1
+    return {key: counts[key] for key in ('unchanged', 'changed', 'baseline', 'unknown', 'unverified', 'html_page')}
+
+
+def partial_document_summary(evidence, counts):
+    """Report proven file changes independently of a failed download in the same run."""
+    if (PREFIX not in evidence.get('task', '') or not evidence.get('prior_successful_runs')
+            or not counts or not counts['changed'] or not counts['unverified']):
+        return None
+    files = _documents(evidence)
+    missing = {url: record for url, record in files.items() if record.get('status') in ('failed', 'pending', 'limit')}
+    if len(missing) != counts['unverified']:
+        return None
+    names = {name for url in missing for name in
+             (url, _file_title(url, files), unquote(urlsplit(url).path.rsplit('/', 1)[-1])) if name}
+    for problem in [*(evidence.get('errors') or []), *((evidence.get('agent') or {}).get('pending') or [])]:
+        if not any(name in problem for name in names):
+            return None
+    findings = []
+    for change in evidence.get('changes', []):
+        detail = email_reports._evidence(change)
+        relevance = (detail.get('ai_assessment') or {}).get('relevance')
+        if relevance == 'irrelevant':
+            continue
+        if (relevance != 'relevant' or (change['kind'] != 'Datei geändert'
+                and not (detail.get('document_relinks') or {}).get('complete'))):
+            return None
+        findings.extend(_change_lines(change, detail, files))
+    if not findings:
+        return None
+    changed = '1 neue Dateifassung' if counts['changed'] == 1 else f"{counts['changed']} neue Dateifassungen"
+    status = [f"{counts['unchanged']} unverändert", changed]
+    if counts['baseline']:
+        status.append(f"{counts['baseline']} erstmals archiviert")
+    if counts['unknown']:
+        status.append(f"{counts['unknown']} ohne belegten Vergleich")
+    status.append(f"{counts['unverified']} ungeprüft")
+    return '\n\n'.join([*dict.fromkeys(findings), ' · '.join(status), *document_gap_lines(evidence)])
 
 
 def _catalog_lines(collection):
@@ -179,13 +269,49 @@ def open_comparisons(evidence):
     return list(dict.fromkeys(urls))
 
 
+def complete_comparison(evidence, irrelevant_urls):
+    """Require a compatible prior capture for each source in this run."""
+    agent = evidence.get('agent') or {}
+    observations = evidence.get('observations') or []
+    review = evidence.get('relevance_review') or {}
+    inventory = evidence.get('document_check') or {}
+    if (not evidence.get('prior_successful_runs') or agent.get('complete') is not True
+            or agent.get('pending') or evidence.get('errors') or review.get('errors') or review.get('uncertain')
+            or inventory.get('failed') or inventory.get('unverified') or not observations):
+        return False
+    if any(item.get('prior_snapshot_available') is not True
+           or (item.get('metadata') or {}).get('comparison_scope_changed') for item in observations):
+        return False
+    for collection in evidence.get('collections', []):
+        if (collection.get('baseline') is not False or
+                ((collection.get('new_entries') or collection.get('updated_entries'))
+                 and collection.get('source') not in irrelevant_urls)):
+            return False
+    for document in inventory.get('documents', []):
+        if ((document.get('extraction') or {}).get('comparison_status') == 'changed'
+                and document.get('url') not in irrelevant_urls):
+            return False
+    counts = document_counts(evidence) or {}
+    return not any(counts.get(key) for key in ('baseline', 'unknown', 'unverified'))
+
+
+def document_coverage_count(inventory):
+    checked, found = inventory.get('checked'), inventory.get('found')
+    if type(checked) is type(found) is int and 0 <= checked < found:
+        return f'{checked} von {found} Dateien geprüft.'
+    return ''
+
+
 def coverage_note(evidence):
     inventory = evidence.get('document_check') or {}
     missing = len(inventory.get('failed') or []) + len(inventory.get('unverified') or [])
-    if missing == 1:
-        return 'Ein Dokument konnte nicht geprüft werden. Die Auswertung gilt nur für die geprüften Quellen.'
     if missing:
-        return f'{missing} Dokumente konnten nicht geprüft werden. Die Auswertung gilt nur für die geprüften Quellen.'
+        status = ('Ein Dokument konnte nicht geprüft werden.' if missing == 1 else
+                  f'{missing} Dokumente konnten nicht geprüft werden.')
+        count = document_coverage_count(inventory)
+        if count:
+            status += ' ' + count
+        return '\n\n'.join([status, *document_gap_lines(evidence)])
     agent = evidence.get('agent') or {}
     if evidence.get('errors') or agent.get('pending') or agent.get('complete') is False:
         return 'Der Prüfauftrag konnte nur teilweise abgeschlossen werden. Einzelheiten stehen unter „Quellen & Details“.'

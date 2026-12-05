@@ -178,9 +178,10 @@ class Enhancements(unittest.TestCase):
   evidence={'text_diff':'RAW_JSON_DIFF_CANARY','collection':{'added':[{'title':'DIN VDE 0100-999:2026-10','url':'https://change.example/new'}],'updated':[{'before':{'title':'Norm B','date':'2026-09'},'after':{'title':'Norm B','date':'2026-10'}}]}}
   data[2][0]['evidence']=json.dumps(evidence)
   text,html=mails.compose(*data);soup=BeautifulSoup(html,'html.parser')
-  for report in (text,soup.get_text(' ',strip=True)):
-   self.assertIn('DIN VDE 0100-999:2026-10 · Neu im Katalog',report)
-   self.assertIn('Katalogeintrag geändert · Norm B · Ausgabe 2026-09 → 2026-10',report)
+  titles=soup.select('[data-item-title]')
+  self.assertEqual([title.get_text(strip=True) for title in titles],['DIN VDE 0100-999:2026-10','Norm B'])
+  self.assertEqual(titles[0].find_next_sibling('p').get_text(strip=True),'Neu im Katalog')
+  self.assertIn('Norm B\nKatalogeintrag geändert · Ausgabe 2026-09 → 2026-10',text)
   self.assertNotIn('RAW_JSON_DIFF_CANARY',text+html)
   self.assertIsNotNone(soup.find('a',href='https://change.example'))
   self.assertEqual(len(soup.select('[data-project-id="change"][data-category="changed"]')),2)

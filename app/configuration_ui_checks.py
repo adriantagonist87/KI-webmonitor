@@ -2,6 +2,7 @@
 
 Run in the app image. Synthetic values only; no external services or scheduler.
 """
+import asyncio
 import os
 from pathlib import Path
 import tempfile
@@ -16,6 +17,7 @@ store.CONFIG = Path(scratch.name) / 'settings.json'
 store.SECRETS = Path(scratch.name) / 'credentials.json'
 store.init()
 import engine
+import model_catalog
 import retention
 import web
 from bs4 import BeautifulSoup
@@ -107,25 +109,64 @@ class ConfigurationUI(unittest.TestCase):
                         self.assertEqual(saved[field], self.saved[field])
                     self.assertEqual(store.persisted_credentials()['omlx_key'], self.saved_secrets['omlx_key'])
 
-    def test_04_discovery_only_fills_uncontrolled_empty_roles(self):
-        store.save_json(store.CONFIG, {**self.saved, 'analysis_model': '', 'vision_model': ''})
-        original_save = store.save_json
-        cache = {}
+    def test_04_search_and_role_choices_keep_active_models_until_saved(self):
+        with patch.object(model_catalog, 'start') as start:
+            self.assertEqual(self.post('/settings/models').headers['location'], '/settings#ki')
+            start.assert_called_once_with(engine.discover_models, engine.probe_model, force=True)
+        key = model_catalog.connection_key()
+        entries = [{'id': 'Text', 'model_type': 'llm'}, {'id': 'Vision', 'model_type': 'vlm'},
+                   {'id': 'Embed', 'model_type': 'embedding'}, {'id': 'Audio', 'model_type': 'audio_stt'},
+                   {'id': 'Chat', 'model_type': 'llm'}]
+        async def probe(role, model):
+            return {'ok': model == 'Text' or role != 'agent_model'}
+        probe = AsyncMock(side_effect=probe)
+        asyncio.run(model_catalog.refresh(key, {}, AsyncMock(return_value=entries), probe, False))
+        self.assertEqual(probe.await_count, 7)
+        self.assertEqual(store.persisted_settings(), self.saved)
+        page = BeautifulSoup(self.client.get('/settings').text, 'html.parser')
+        for field, compatible in [('agent_model','Text'), ('analysis_model','Text'), ('vision_model','Vision')]:
+            control = page.select_one('select#' + field)
+            self.assertEqual([o['value'] for o in control.select('option')], ['', self.saved[field], compatible])
+            self.assertEqual(control.select_one('[selected]')['value'], self.saved[field])
+        self.assertEqual(self.post('/settings/omlx', omlx_url=self.saved['omlx_url'], agent_model='Text',
+                                   analysis_model='Text', vision_model='Vision').status_code, 303)
+        self.assertEqual(store.settings()['vision_model'], 'Vision')
 
-        def save(target, value):
-            if target in (store.CONFIG, store.SECRETS):
-                return original_save(target, value)
-            cache[target.name] = value
+    def test_08_daily_refresh_reuses_probes_and_removes_missing_models(self):
+        entries = [{'id': 'First'}, {'id': 'Second'}]
+        fetch = AsyncMock(return_value=entries)
+        probe = AsyncMock(return_value={'ok': True})
+        key = model_catalog.connection_key()
+        async def run():
+            first = model_catalog.start(fetch, probe)
+            self.assertIs(model_catalog.start(fetch, probe, force=True), first)
+            await first
+            self.assertEqual(probe.await_count, 6)
+            self.assertIsNone(model_catalog.start(fetch, probe))
+            catalog = model_catalog.cached(key)
+            catalog['next'] = '2000'
+            store.save_json(store.CONFIG.with_name('model-catalog.json'), catalog)
+            fetch.return_value = [{'id': 'Second'}, {'id': 'Third', 'model_type': 'llm'}]
+            await model_catalog.start(fetch, probe)
+            self.assertEqual(probe.await_count, 8)
+            self.assertEqual(set(model_catalog.cached(key)['models']), {'Second', 'Third'})
+            await model_catalog.start(fetch, probe, force=True)
+            self.assertEqual(probe.await_count, 13)
+        asyncio.run(run())
 
-        with self.overrides(), patch.object(engine, 'discover_models', new=AsyncMock(
-                return_value=[{'id': 'Discovered Model'}])), patch.object(web, 'save_json', side_effect=save):
-            self.assertEqual(self.post('/settings/models').status_code, 303)
-        saved = store.persisted_settings()
-        self.assertEqual(saved['agent_model'], 'Saved Agent')
-        self.assertEqual(saved['analysis_model'], 'Discovered Model')
-        self.assertEqual(saved['vision_model'], 'Discovered Model')
-        self.assertIn('models.json', cache)
-        self.assert_environment_not_persisted()
+    def test_09_failed_search_keeps_only_the_same_connections_last_catalog(self):
+        key = model_catalog.connection_key()
+        fetch = AsyncMock(return_value=[{'id': 'Confirmed'}])
+        probe = AsyncMock(return_value={'ok': True})
+        asyncio.run(model_catalog.refresh(key, {}, fetch, probe, False))
+        fetch.side_effect = TimeoutError()
+        asyncio.run(model_catalog.refresh(key, model_catalog.cached(key), fetch, probe, True))
+        catalog = model_catalog.cached(key)
+        self.assertIn('error', catalog)
+        self.assertEqual(model_catalog.choices(catalog)['vision_model'], ['Confirmed'])
+        with self.overrides():
+            self.assertEqual(model_catalog.cached(model_catalog.connection_key()), {})
+        self.assertNotIn(self.saved_secrets['omlx_key'], store.CONFIG.with_name('model-catalog.json').read_text())
 
     def test_05_invalid_ui_configuration_is_atomic_and_errors_do_not_echo_values(self):
         before = (store.CONFIG.read_bytes(), store.SECRETS.read_bytes())

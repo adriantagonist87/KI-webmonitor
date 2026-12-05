@@ -366,6 +366,19 @@ class DocumentFiles(unittest.TestCase):
             for row in manifest['documents']:
                 self.assertEqual(archive.read(row['filename']),first['raw'])
 
+    def test_office_creation_and_modification_preserve_the_original_offsets(self):
+        payload = io.BytesIO()
+        with zipfile.ZipFile(payload, 'w') as office:
+            office.writestr('docProps/core.xml', '<core><created>2023-05-18T08:15:17.123456+02:00</created>'
+                            '<modified>2025-12-03T18:42:23-05:00</modified></core>')
+        self.add(raw=payload.getvalue(), url='https://example.test/Plan.xlsx', extension='.xlsx')
+        with zipfile.ZipFile(io.BytesIO(b''.join(files.prepare_zip().iterator()))) as archive:
+            entry = json.loads(archive.read('dateien.json'))['documents'][0]
+            self.assertEqual(entry['created_at'], '2023-05-18T06:15:17.123456+00:00')
+            self.assertEqual(entry['modified_at'], '2025-12-03T23:42:23+00:00')
+            self.assertEqual(entry['created_at_source'], 'Dokumentmetadaten')
+            self.assertEqual(entry['modified_at_source'], 'Dokumentmetadaten')
+
     def test_22_archive_limits_count_cross_project_copies_and_release_the_lock(self):
         first=self.add()
         self.add(raw=first['raw'],pid='p2')

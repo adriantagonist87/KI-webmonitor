@@ -1,0 +1,85 @@
+{% set files_sort = files_sort|default('changed_at') %}
+{% set files_direction = files_direction|default('desc') %}
+{% set files_query = files_query|default('') %}
+{% set filters = file_filters|default({}) %}
+{% set links = file_sort_links|default({}) %}
+{% macro header(key,label,css) %}
+<th scope="col" class="files-{{css}}-column" aria-sort="{{('descending' if files_direction=='desc' else 'ascending') if files_sort==key else 'none'}}">
+  <a href="{{links.get(key,'/files')}}" data-files-sort data-files-sort-key="{{key}}" title="Nach {{label}} sortieren">{{label}}<span class="file-sort-arrow" aria-hidden="true">{{('↓' if files_direction=='desc' else '↑') if files_sort==key else '↕'}}</span></a>
+  <div class="files-column-fields">{{caller()}}</div>
+</th>
+{% endmacro %}
+{% macro text_filter(key,label,suggestions='') %}
+<input type="text" name="{{key}}" value="{{filters.get(key,'')}}" maxlength="512" aria-label="{{label}} filtern" aria-describedby="files-pattern-help" placeholder="Suchmuster" data-file-filter{% if suggestions %} list="{{suggestions}}"{% endif %}>
+{% endmacro %}
+{% macro range_field(key,label,caption,kind) %}
+<label class="files-range-field"><span>{{caption}}</span><input type="{{kind}}" name="{{key}}" value="{{filters.get(key,'')}}" aria-label="{{label}}"{% if kind=='number' %} min="0" step="0.000001" inputmode="decimal"{% endif %} data-file-filter></label>
+{% endmacro %}
+{% macro order_fields() %}
+<input type="hidden" name="sort" value="{{files_sort}}"><input type="hidden" name="direction" value="{{files_direction}}">
+{% endmacro %}
+
+<div class="page-heading files-heading"><h1>Globales Dateiverzeichnis</h1></div>
+<form class="files-search-form" action="/files" method="get" data-files-search role="search">
+  <div class="files-search-input"><label class="sr-only" for="files-query">Dateien nach Name, Metadaten oder Projekt durchsuchen</label>{{icon('search')}}<input id="files-query" name="q" type="search" value="{{files_query}}" maxlength="512" placeholder="Dokumentname, Dateiname, Metadaten oder Projekt …" autocomplete="off" data-files-query><button class="neutral icon-button" type="submit" title="Dateien suchen" aria-label="Dateien suchen">{{icon('search')}}</button></div>
+  <span data-files-search-params>{{order_fields()}}{% for key,value in filters.items() %}<input type="hidden" name="{{key}}" value="{{value}}">{% endfor %}</span>
+</form>
+<p class="field-help" id="files-pattern-help">Textfilter finden auch Wortteile. * steht für beliebig viele Zeichen, ? für ein Zeichen. Mehrere Suchbegriffe lassen sich kombinieren.</p>
+<p class="files-request-status field-help" data-files-request-status role="status" hidden></p>
+<dialog id="files-zip-dialog" class="run-all-dialog" aria-labelledby="files-zip-question">
+  <h2 id="files-zip-question">Auch alle Vorversionen herunterladen?</h2>
+  <form class="form-footer" method="get" action="/files/download-all.zip">
+    <button type="submit" class="button neutral" name="include_previous" value="1">Ja</button>
+    <button type="submit" class="button outline-green" name="include_previous" value="0" autofocus>Nein</button>
+    <button type="submit" class="button danger" formmethod="dialog">Abbrechen</button>
+  </form>
+</dialog>
+<div data-files-results tabindex="-1">
+<form method="get" action="/files" data-column-form{% if filters %} data-applied{% endif %}>
+  {{order_fields()}}<input type="hidden" name="q" value="{{files_query}}">
+  <div class="files-toolbar">
+    <div class="files-filter-actions" data-column-actions{% if not filters %} hidden{% endif %}>
+      <button type="submit">Jetzt filtern</button>
+      <a class="button neutral" data-clear-columns href="{{files_reset_url|default('/files')}}">Filter zurücksetzen</a>
+    </div>
+    {% if not filters %}<noscript><button type="submit">Jetzt filtern</button></noscript>{% endif %}
+    <div class="files-download-actions">
+      {% if filtered_zip_url %}<a class="button outline-green files-download-all" href="{{filtered_zip_url}}" data-filtered-zip download>{{icon('download')}}<span>Gefilterte Dokumente herunterladen</span></a>{% endif %}
+      <button type="button" class="button secondary files-download-all" data-files-zip commandfor="files-zip-dialog" command="show-modal" aria-haspopup="dialog" aria-controls="files-zip-dialog">{{icon('download')}}<span>Alle Dokumente herunterladen</span></button>
+    </div>
+  </div>
+  <p class="files-result-count muted" role="status" data-files-count>{{files_matched|default(file_rows|length)}} / {{files_total|default(file_rows|length)}} Einträge</p>
+  {% if files_unavailable|default(0) %}<p class="field-help">{{files_unavailable}} archivierte Datei{{'en' if files_unavailable!=1 else ''}} derzeit nicht verfügbar.</p>{% endif %}
+  <datalist id="file-tags">{% for name in file_tag_names %}<option value="{{name}}"></option>{% endfor %}</datalist>
+  <datalist id="file-projects">{% for name in file_project_names %}<option value="{{name}}"></option>{% endfor %}</datalist>
+  <div class="files-table-scroll" role="region" aria-label="Offline gespeicherte Dateien" tabindex="0">
+  <table class="files-table" data-files-table>
+    <thead><tr>
+      {% call header('tags','Tags','tags') %}{{text_filter('tag','Tags','file-tags')}}{% endcall %}
+      {% call header('project','Projekt','project') %}{{text_filter('project','Projekt','file-projects')}}{% endcall %}
+      {% call header('type','Dateityp','type') %}
+        <select name="type" aria-label="Dateityp filtern" data-file-filter><option value="">Alle</option>{% for type in file_types %}<option value="{{type}}"{% if filters.get('type','')|upper==type %} selected{% endif %}>{{type}}</option>{% endfor %}</select>
+      {% endcall %}
+      {% call header('document_name','Dokumentname','document-name') %}{{text_filter('document_name','Dokumentname')}}{% endcall %}
+      {% call header('name','Dateiname','name') %}
+        {{text_filter('name','Dateiname')}}
+        <select name="version" aria-label="Dateifassung filtern" data-file-filter><option value="">Alle Fassungen</option><option value="current"{% if filters.get('version')=='current' %} selected{% endif %}>Aktuell</option><option value="previous"{% if filters.get('version')=='previous' %} selected{% endif %}>Vorversion</option></select>
+      {% endcall %}
+      {% call header('size','Größe (MB)','size') %}
+        {{range_field('size_min','Größe von (MB)','Von','number')}}
+        {{range_field('size_max','Größe bis (MB)','Bis','number')}}
+        <strong class="files-size-total" data-size-total title="{{files_matched_bytes|default(0)}} Byte">Summe {{files_matched_bytes|default(0)|file_size_mb}}</strong>
+      {% endcall %}
+      {% call header('changed_at','Zuletzt geändert am','date') %}
+        {{range_field('date_from','Geändert von','Von','date')}}
+        {{range_field('date_to','Geändert bis','Bis','date')}}
+      {% endcall %}
+      <th scope="col" class="files-download-column">Download</th>
+    </tr></thead>
+    <tbody>
+{% for file in file_rows %}<tr data-file-row data-file-id="{{file.id}}"><td class="files-tags-column"><div class="file-tag-list">{% for tag in file.tags %}{{tag_chip(tag)}}{% else %}<span class="muted">—</span>{% endfor %}</div></td><td class="files-project-column"><a class="file-project-link" href="/projects/{{file.project_id}}">{{project_favicon(file_project_icons[file.project_id])}}<span>{{file.project_name}}</span></a></td><td class="files-type-column"><span class="file-type-icon file-icon{% if file.file_type|length>3 %} file-icon--long-label{% endif %}" data-file="{{file.file_type|lower}}" title="{{file.file_type}}-Datei" role="img" aria-label="{{file.file_type}}-Datei"></span></td><td class="files-document-name-column"><span class="file-document-name" title="{{file.document_name|default('—')}} · {{file.document_name_origin|default('Erste Seite wird noch geprüft')}}">{{file.document_name|default('—')}}</span></td><td class="files-name-column"><a class="file-name" href="/documents/{{file.id}}?from=files" title="{{file.filename}}">{{file.filename}}</a>{% if not (file.is_current|default(true)) %}<span class="file-version muted">Vorversion</span>{% endif %}{% if file.metadata %} <details class="file-metadata"><summary title="Metadaten">{{icon('info')}}<span class="sr-only">Metadaten</span><span class="file-metadata-label" aria-hidden="true">Metadaten</span></summary><dl>{% for label,value in file.metadata.items() %}{% if value %}<dt>{{label}}</dt><dd>{{value}}</dd>{% endif %}{% endfor %}</dl></details>{% endif %}</td><td class="files-size-column">{{file.size|file_size_mb}}</td><td class="files-date-column"><time datetime="{{file.changed_at}}" title="{{file.changed_title|default('Zeitpunkt, an dem diese Dateiversion erkannt wurde.')}}">{{file.changed_at|localtime}}</time></td><td class="files-download-column"><a class="button neutral icon-button" href="/files/{{file.id}}/download" download title="{{file.filename}} herunterladen" aria-label="{{file.filename}} herunterladen">{{icon('download')}}</a></td></tr>{% endfor %}
+    </tbody>
+  </table></div>
+  {% if not file_rows %}<p class="files-empty muted">{{'Keine Dateien für diese Auswahl.' if filters or files_query else 'Noch keine Dateien offline gespeichert.'}}</p>{% endif %}
+</form>
+</div>

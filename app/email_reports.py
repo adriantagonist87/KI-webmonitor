@@ -12,9 +12,11 @@ from report_render import render_report
 from report_images import Images,validate as validate_images,CID
 from project_meta import normalize_tags,normalize_color
 from lan_access import public_origin
-from dke_standards import PRESTANDARD_KIND
+from dke_standards import PRESTANDARD_KIND, matches as dke_source
+from dke_numbers import sections as dke_sections, selected_type_for_record
 import attention,store
 import article_headlines
+import weekly_entries
 
 PRIVATE_KEYS={'token','password','passwort','api_key','apikey','access_token','authorization','abonummer','plz','secret'}
 URL_TEXT=re.compile(r'https?://[^\s<>"\']+',re.I)
@@ -187,6 +189,10 @@ def _page_title_change(evidence):
 
 
 def specific_details(change, evidence, titles_by_run, *, catalog_limit=240):
+    from document_analysis import description
+    content = [str(r['title'])+' · '+line for r in evidence.get('document_content',[]) if
+               isinstance(r,dict) and isinstance(r.get('title'),str) and (r.get('error') or isinstance(r.get('findings'),list))
+               for line in description(r)]
     relinks = _record(evidence.get('document_relinks'))
     files = [f for f in _sequence(relinks.get('files')) if isinstance(f,dict) and f.get('previous_sha256') != f.get('current_sha256')]
     names = ['Neue Dateifassung · ' + plain(f.get('title'), 320) for f in files]
@@ -194,8 +200,8 @@ def specific_details(change, evidence, titles_by_run, *, catalog_limit=240):
         if isinstance(item, dict) and item.get('direction') in ('added', 'removed'):
             label = 'Neu verlinkt' if item['direction'] == 'added' else 'Nicht mehr verlinkt'
             names.append(label + ' · ' + plain(item.get('title'), 320))
-    if names:
-        return names
+    if content or names:
+        return content + names
     if details := list(catalog_details(_record(evidence.get('collection')), limit=catalog_limit)):
         return details
     if evidence.get('comparison_mode') == 'sha256' or change['kind'] in ('Datei geändert', 'Neues Dokument'):
@@ -296,7 +302,11 @@ def build_model(projects,runs,changes,tags,start,end,base_url=None,source_snapsh
     views={};titles_by_run={}
     for p in projects:
         if p['id'] in views:continue
-        items=per_project.get(p['id'],[]);important=[c for c in items if attention.priority(c['kind'],_evidence(c))=='attention']
+        items=per_project.get(p['id'],[])
+        scoped = p.get('dke_vde_only') and dke_source(p['url'])
+        if scoped:
+            items = [c for c in items if selected_type_for_record(_evidence(c).get('publication'))]
+        important=[c for c in items if attention.priority(c['kind'],_evidence(c))=='attention']
         run=latest.get(p['id']);problem=_problem(run)
         gaps=days_without_success(r for r in runs if r['project_id']==p['id'])
         category='changed' if important else 'notice' if items or problem or p.get('baseline') else 'unchanged'
@@ -304,7 +314,15 @@ def build_model(projects,runs,changes,tags,start,end,base_url=None,source_snapsh
         message=_fallback(selected,category)
         if not message:message=problem or ('Ausgangsstand erfasst; noch kein Vorher-/Nachher-Vergleich.' if p.get('baseline') else '')
         details=[]
-        if important:
+        publication_sections = {}
+        if scoped and important:
+            publication_sections = dke_sections(
+                (_evidence(c)['publication'], detail) for c in important
+                for detail in (specific_details(c, _evidence(c), titles_by_run) or [_fallback([c], category)]))
+            publication_sections = {heading: lines for heading, lines in publication_sections.items() if lines}
+            details = [line for lines in publication_sections.values() for line in lines]
+            message = 'Eine neue Ausgabe' if len(important) == 1 else f'{len(important)} neue Ausgaben'
+        elif important:
             specific=[specific_details(c,_evidence(c),titles_by_run) for c in important]
             if len(important)>1 or any(specific):
                 details=[line for c, lines in zip(important,specific) for line in (lines or [_fallback([c],category)])]
@@ -340,6 +358,13 @@ def build_model(projects,runs,changes,tags,start,end,base_url=None,source_snapsh
             'source_page':source_page,'prestandards':list(dict.fromkeys(prestandards)),
             'category':category,'message':message,'details':details,
             'coverage_gaps':gaps,'problem':problem if items else '', 'notice_count':len(items)-len(important),'change_count':len(important),'evidence':evidence}
+        # Titles may themselves contain the separator used in a stored detail line.
+        document_titles = {r['title'] for c in important for r in _sequence(_evidence(c).get('document_content'))
+                           if isinstance(r, dict) and isinstance(r.get('title'), str) and ' · ' in r['title']}
+        if document_titles:
+            views[p['id']]['document_titles'] = sorted(document_titles)
+        if publication_sections:
+            views[p['id']]['publication_sections'] = publication_sections
         try:names=normalize_tags(json.loads(p.get('tags','[]')) if isinstance(p.get('tags'),str) else p.get('tags',[]))
         except (ValueError,TypeError):names=[]
         for name in names or ['Ohne Tag']:
@@ -400,6 +425,10 @@ def for_distribution(model,distribution):
                    'details':p.get('details',[]) if p['category']=='changed' else [],
                    'problem':'','notice_count':0,'change_count':p['change_count'],'evidence':[],
                    'prestandards':p.get('prestandards',[])}
+        if p.get('document_titles'):
+            views[pid]['document_titles'] = p['document_titles']
+        if p.get('publication_sections'):
+            views[pid]['publication_sections'] = p['publication_sections']
     groups=[];grouped=set()
     for original in model['groups']:
         if original.get('id') not in tag_ids:continue
@@ -440,6 +469,16 @@ def render(model, icons=None):
             'prestandards': _strip_unapproved_urls(' · '.join(_sequence(project.get('prestandards'))), set()),
         }
 
+        if project.get('publication_sections'):
+            views[pid]['publication_sections'] = {
+                heading: [_strip_unapproved_urls(line, set()) for line in entries]
+                for heading, entries in project['publication_sections'].items()}
+        if project['category'] == 'changed':
+            view = views[pid]
+            view['document_titles'] = [_strip_unapproved_urls(title, set())
+                                       for title in _sequence(project.get('document_titles'))]
+            view['sections'] = weekly_entries.sections(view)
+            view['caption'] = view['message'] if view['details'] and view['details'] != [view['message']] else ''
     changed = sorted((p for p in views.values() if p['category'] == 'changed'),
                      key=lambda p: (p['name'].casefold(), p['id']))
     groups = [{'name': group['name'], 'projects': [views[pid] for pid in group['projects'] if pid in views]}
@@ -470,14 +509,23 @@ def render(model, icons=None):
                 continue
             text.append(f'{label} ({len(projects)})')
             for project in projects:
-                if category == 'changed':
-                    text.append(project['message'])
                 text.append(project['name'] + (' · ' + project['url'] if project['url'] else ''))
                 if category == 'changed':
-                    text.extend('• ' + line for line in project['details'])
+                    if project['caption']:
+                        text.append(project['caption'])
+                    for section in project['sections']:
+                        if section['heading']:
+                            text.extend(['', section['heading']])
+                        for entry in section['entries']:
+                            text.extend(['', entry['title']])
+                            if entry['number']:
+                                text.append(entry['number'])
+                            for note in entry['notes']:
+                                prefix = '• ' if len(entry['notes']) > 1 else ''
+                                text.append(prefix + ' '.join(filter(None, (note['text'], note['pages']))))
                     if project['source_page']:
                         text.append('Originalquelle · ' + project['source_page'])
-                    if project['prestandards']:
+                    if project['prestandards'] and not project.get('publication_sections'):
                         text.append(project['prestandards'])
             text.append('')
     if gaps:

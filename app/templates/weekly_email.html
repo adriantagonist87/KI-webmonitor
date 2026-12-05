@@ -11,6 +11,9 @@
   </tr>
 </table>
 {% endmacro %}
+{% macro entry_note(note) -%}
+{{ note.text }}{% if note.pages %} <span style="font-size:12px;color:#526580">{{ note.pages }}</span>{% endif %}
+{%- endmacro %}
 <!doctype html>
 <html lang="de">
 <head>
@@ -39,33 +42,36 @@
   </table>
   <p style="margin:11px 0 16px;font-size:14px;line-height:20px"><strong>Zusammenfassung</strong> · {{ summary }}</p>
   {% if changed %}
-  <table data-change-table width="100%" cellpadding="0" cellspacing="0" style="table-layout:fixed;border-collapse:collapse;border:1px solid #d3dde9">
-    <colgroup><col width="37%"><col width="63%"></colgroup>
-    <thead>
-      <tr><td colspan="2" bgcolor="#245673" style="padding:7px 10px;color:#ffffff"><h2 style="margin:0;font-size:16px;line-height:21px">Relevante Änderungen ({{ changed|length }})</h2></td></tr>
-      <tr bgcolor="#e5ecf3">
-        <th scope="col" width="37%" align="left" style="padding:6px 10px;font-size:13px;border-right:1px solid #d3dde9">Quelle</th>
-        <th scope="col" width="63%" align="left" style="padding:6px 10px;font-size:13px">Änderung</th>
-      </tr>
-    </thead>
-    <tbody>
-    {% for project in changed %}
-      <tr data-change-project-id="{{ project.id }}">
-        <td valign="top" style="padding:8px 10px;border-top:1px solid #d3dde9;border-right:1px solid #d3dde9">{{ source_name(project) }}</td>
-        <td valign="top" style="padding:8px 10px;border-top:1px solid #d3dde9;font-size:13px;line-height:18px;word-wrap:break-word">
-          <strong>{{ project.message }}</strong>
-          {% if project.details %}
-          <ul style="margin:4px 0 6px;padding-left:16px">
-          {% for detail in project.details %}<li style="margin-bottom:4px">{{ detail }}</li>{% endfor %}
-          </ul>
-          {% endif %}
-          {% if project.prestandards %}<div style="margin-top:3px;color:#526580">{{ project.prestandards }}</div>{% endif %}
-          {% if project.source_page %}<div style="margin-top:3px;font-size:12px">{{ mail_link(project.source_page,'Originalquelle') }}</div>{% endif %}
+  <h2 style="margin:22px 0 12px;font-size:19px;line-height:24px;color:#19283e">Relevante Änderungen</h2>
+  {% for project in changed %}
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="table-layout:fixed;margin:0 0 25px;border:1px solid #d3dde9">
+    <tr data-change-project-id="{{ project.id }}"><td style="word-wrap:break-word">
+      <table role="presentation" width="100%" bgcolor="#e6eef4" cellpadding="0" cellspacing="0"><tr>
+        <td style="padding:11px 16px 10px;border-left:3px solid #245673">
+          <h3 style="margin:0;font:700 16px/22px Arial,Helvetica,sans-serif;color:#173c54"><img src="cid:{{ project.cid }}" width="16" height="16" alt="" style="border:0;vertical-align:-2px"> &nbsp;{{ project.name }}</h3>
+          {% if project.caption %}<div style="margin-top:2px;font:13px/18px Arial,Helvetica,sans-serif;color:#40586b">{{ project.caption }}</div>{% endif %}
         </td>
-      </tr>
-    {% endfor %}
-    </tbody>
+      </tr></table>
+      {% for section in project.sections %}
+      {% if section.heading %}<h4 style="margin:0;padding:12px 16px 4px;color:#245673;font-size:14px;line-height:19px">{{ section.heading }}</h4>{% endif %}
+      {% set level = 5 if section.heading else 4 %}
+      {% for entry in section.entries %}
+      <div style="margin:0 16px;padding:12px 0;{% if not loop.first %}border-top:1px solid #e2e8ee{% endif %}">
+        <h{{ level }} data-item-title style="margin:0;color:#172c41;font:700 16px/22px Arial,Helvetica,sans-serif">{{ entry.title }}</h{{ level }}>
+        {% if entry.number %}<p style="margin:3px 0 0;font:13px/19px Arial,Helvetica,sans-serif;color:#40586b">{{ entry.number }}</p>{% endif %}
+        {% if entry.notes|length > 1 %}
+        <ul style="margin:5px 0 0;padding-left:19px;font:14px/21px Arial,Helvetica,sans-serif;color:#283d50">
+          {% for note in entry.notes %}<li style="margin:0 0 4px">{{ entry_note(note) }}</li>{% endfor %}
+        </ul>
+        {% elif entry.notes %}<p style="margin:4px 0 0;font:14px/21px Arial,Helvetica,sans-serif;color:#283d50">{{ entry_note(entry.notes[0]) }}</p>{% endif %}
+      </div>
+      {% endfor %}
+      {% endfor %}
+      {% if project.prestandards and not project.publication_sections %}<div style="margin:0 16px 8px;color:#526580">{{ project.prestandards }}</div>{% endif %}
+      {% if project.source_page %}<div style="padding:0 16px 12px;font:13px/18px Arial,Helvetica,sans-serif">{{ mail_link(project.source_page,'Originalquelle') }}</div>{% endif %}
+    </td></tr>
   </table>
+  {% endfor %}
   {% endif %}
   {% if gaps %}<p><strong>Tage ohne erfolgreiche Prüfung</strong><br>{% for name,dates in gaps %}{{ name }} · {{ dates }}<br>{% endfor %}</p>{% endif %}
   <table data-source-overview role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin-top:16px;border:1px solid #d3dde9;border-collapse:collapse">

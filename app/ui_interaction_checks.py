@@ -142,6 +142,52 @@ class FrontendInteractions(unittest.IsolatedAsyncioTestCase):
     async def open(self, path='/'):
         await self.page.goto(ORIGIN + path, wait_until='networkidle')
 
+    async def test_project_filters_survive_browser_back_and_expire_after_ten_minutes(self):
+        alpha = project()
+        alpha['attention_count'] = 1
+        self.dashboard_projects = [alpha, project('beta', 1)]
+        await self.page.clock.install()
+        await self.open()
+        changes = self.page.get_by_role('button', name=re.compile(r'^Änderungen'))
+        tags = self.page.get_by_label('Tags / Gruppen filtern')
+        await changes.click()
+        await tags.select_option('arbeit')
+        cookie = next(c for c in await self.context.cookies(ORIGIN) if c['name'] == 'kiwm_project_filters')
+        remaining = cookie['expires'] - await self.page.evaluate('Date.now() / 1000')
+        self.assertGreater(remaining, 590)
+        self.assertLessEqual(remaining, 601)
+        self.assertTrue(cookie['secure'])
+        self.assertEqual(cookie['sameSite'], 'Lax')
+
+        await self.page.get_by_role('link', name='Projekt alpha', exact=True).click()
+        await self.page.wait_for_url(ORIGIN + '/projects/alpha')
+        await self.page.go_back(wait_until='commit')
+        await expect(changes).to_have_attribute('aria-pressed', 'true')
+        await expect(tags).to_have_value('arbeit')
+        await expect(self.page.locator('[data-project]:visible')).to_have_count(1)
+        restored = next(c for c in await self.context.cookies(ORIGIN) if c['name'] == 'kiwm_project_filters')
+        self.assertEqual(restored['expires'], cookie['expires'])
+
+        await self.page.reload(wait_until='domcontentloaded')
+        await expect(changes).to_have_attribute('aria-pressed', 'true')
+        await expect(tags).to_have_value('arbeit')
+
+        await self.page.clock.fast_forward(601_000)
+        await expect(self.page.locator('[data-filter=all]')).to_have_attribute('aria-pressed', 'true')
+        await expect(tags).to_have_value('')
+        await expect(self.page.locator('[data-project]:visible')).to_have_count(2)
+
+    async def test_explicit_tag_link_can_override_and_clear_the_saved_tag(self):
+        await self.open()
+        tags = self.page.get_by_label('Tags / Gruppen filtern')
+        await tags.select_option('arbeit')
+        await self.open('/?tag=privat')
+        await expect(tags).to_have_value('privat')
+        await tags.select_option('')
+        await self.page.reload(wait_until='domcontentloaded')
+        await expect(tags).to_have_value('')
+        self.assertFalse(any(c['name'] == 'kiwm_project_filters' for c in await self.context.cookies(ORIGIN)))
+
     async def test_dashboard_sort_options_filters_and_live_updates(self):
         alpha, beta, gamma, delta = project(), project('beta', 1), project('gamma'), project('delta', 1)
         alpha.update(last_checked='2026-11-03T10:00:00Z', last_change='2026-11-02T10:00:00Z',

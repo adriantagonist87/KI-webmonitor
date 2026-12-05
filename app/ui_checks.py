@@ -102,15 +102,126 @@ class UI(unittest.TestCase):
   page=BeautifulSoup(response.text,'html.parser')
   history=next(block for block in page.select('details.card')
                if block.find('summary',recursive=False) is not None
-               and block.find('summary',recursive=False).get_text(strip=True).startswith('Verlauf ('))
-  self.assertTrue(history.has_attr('open'))
+               and block.find('summary',recursive=False).get_text(strip=True).startswith('Prüfverlauf ('))
+  self.assertFalse(history.has_attr('open'))
   self.assertEqual([th.get_text(strip=True) for th in history.select('th')],
-                   ['Prüfung · Europe/Berlin','Status','Änderungen'])
+                   ['Prüfzeitpunkt · Europe/Berlin','Status','Ergebnis','Meldungen'])
   links={link['href'].removeprefix('/runs/'):link
          for link in history.select('a[href^="/runs/"]')}
   for link in links.values():
    self.assertTrue(link.get('aria-label','').startswith(link.get_text(strip=True)+' · '))
   return links
+
+ def test_latest_unchanged_uses_this_completed_comparison(self):
+  pid=self.history_project('quiet-project')
+  rid='quiet-latest'
+  self.history_run(pid,'quiet-old')
+  self.history_change(pid,'quiet-old','Inhalt geändert',relevance='relevant')
+  self.history_run(pid,rid,index=1)
+  execute('UPDATE runs SET summary=? WHERE id=?',('**218 Publikationen** in der Kategorie geprüft.',rid))
+  evidence={'agent':{'complete':True},'prior_successful_runs':1,'observations':[{'prior_snapshot_available':True}]}
+  path=DATA/'artifacts'/rid/'evidence.json'
+  def report():
+   page=BeautifulSoup(self.client.get('/projects/'+pid).content,'html.parser')
+   self.assertIsNotNone(page.select_one('#changes'))
+   return page.select_one('[data-latest-summary] .report')
+  for overrides in ({}, {'agent':{'complete':False}}, {'agent':{'complete':True,'pending':['Quelle offen']}},
+                    {'prior_successful_runs':0}, {'observations':[]}, {'observations':[{'prior_snapshot_available':False}]},
+                    {'observations':[{'prior_snapshot_available':True,'metadata':{'comparison_scope_changed':True}}]},
+                    {'errors':['Quelle fehlt']}, {'collections':[{'baseline':True}]},
+                    {'collections':[{'baseline':False,'new_entries':['Neue Norm']}]},
+                    {'document_check':{'unverified':['https://example.org/a.pdf']}},
+                    {'relevance_review':{'uncertain':1}}):
+   with self.subTest(overrides=overrides):
+    save_json(path,{**evidence,**overrides})
+    self.assertEqual(report().select_one('[data-unchanged-result]') is not None,not overrides)
+  save_json(path,evidence)
+  self.history_change(pid,rid,'Inhalt geändert',relevance='irrelevant')
+  for text in ('Keine Änderungen erkannt.', '**Keine Änderungen erkannt.**', 'Keine Änderungen erkannt. Weitere Einzelheiten.'):
+   with self.subTest(text=text):
+    execute('UPDATE runs SET summary=? WHERE id=?',(text+'\n\n**218 Publikationen** in der Kategorie geprüft.',rid))
+    body=report()
+    self.assertEqual(body.find(recursive=False).strong.get_text(),'Keine Änderungen erkannt.')
+    self.assertEqual(body.get_text().count('Keine Änderungen erkannt.'),1)
+    self.assertIn('218 Publikationen',body.get_text())
+    if 'Einzelheiten' in text:self.assertIn('Weitere Einzelheiten.',body.get_text())
+  for status in ('partial','failed'):
+   execute('UPDATE runs SET status=? WHERE id=?',(status,rid))
+   self.assertIsNone(report().select_one('[data-unchanged-result]'))
+  execute("UPDATE runs SET status='success' WHERE id=?",(rid,))
+  change=self.history_change(pid,rid,'Inhalt geändert',relevance='uncertain')
+  self.assertIsNone(report().select_one('[data-unchanged-result]'))
+  execute('UPDATE changes SET evidence=? WHERE id=?',(json.dumps({'ai_assessment':{'relevance':'relevant'}}),change))
+  execute('INSERT INTO change_reviews VALUES(?,?)',(change,now()))
+  self.assertIsNone(report().select_one('[data-unchanged-result]'))
+
+ def test_latest_index_requires_a_successful_compatible_predecessor(self):
+  import dke_standards, github_releases, obsidian_changelog, vds_category
+  for i,controller in enumerate((dke_standards,github_releases,obsidian_changelog,vds_category)):
+   with self.subTest(controller=controller.__name__):
+    pid=self.history_project('quiet-index-'+str(i))
+    for j,(prefix,url,status,expected) in enumerate((
+        (controller.INDEX,'https://example.org/other','success',False),
+        (controller.INDEX,'https://example.org','failed',False),
+        ('other-format:','https://example.org','success',False),
+        (controller.INDEX,'https://example.org','success',False),
+        (controller.INDEX,'https://example.org','success',True))):
+     rid=pid+'-'+str(j)
+     self.history_run(pid,rid,status,index=j)
+     execute('INSERT INTO snapshots VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
+             (uid(),rid,pid,url,'page',now(),'hash','hash',prefix+'{}','[]',None,None,None))
+     page=BeautifulSoup(self.client.get('/projects/'+pid).content,'html.parser')
+     self.assertEqual(page.select_one('[data-latest-summary] [data-unchanged-result]') is not None,expected)
+
+ def test_open_messages_group_by_run_and_survive_later_comparisons(self):
+  pid=self.history_project('message-groups')
+  def view():
+   return BeautifulSoup(self.client.get('/projects/'+pid).content,'html.parser')
+  self.history_run(pid,'messages-older')
+  for _ in range(2):self.history_change(pid,'messages-older','Inhalt geändert',relevance='relevant')
+  self.assertEqual(view().select_one('#changes > summary').get_text(strip=True),'2 Meldungen aus dieser Prüfung noch zu bestätigen')
+  self.history_run(pid,'messages-newer',index=1)
+  self.history_change(pid,'messages-newer','Inhalt geändert',relevance='relevant')
+  hint=self.history_change(pid,'messages-newer','Visuelle Abweichung',relevance='uncertain')
+  page=view()
+  self.assertEqual(page.select_one('#changes > summary').get_text(strip=True),'3 Meldungen noch zu bestätigen')
+  groups=page.select('#changes [data-finding-run]')
+  self.assertEqual([(g['data-finding-run'],len(g.select('[data-finding-id]'))) for g in groups],
+                   [('messages-newer',1),('messages-older',2)])
+  self.assertIn('Aus dieser Prüfung',groups[0].h3.get_text())
+  self.assertIn('Aus früherer Prüfung',groups[1].h3.get_text())
+  fields={i['name']:i['value'] for i in page.select('#changes form input')}
+  self.assertEqual(fields['scope'],'attention')
+  self.assertEqual(self.client.post('/projects/'+pid+'/review',data=fields).status_code,200)
+  page=view()
+  self.assertIsNone(page.select_one('#changes'))
+  self.assertIsNotNone(page.select_one('[data-reviewed]'))
+  self.assertIsNotNone(page.select_one('[data-change-notices]'))
+  self.assertIsNone(one('SELECT * FROM change_reviews WHERE change_id=?',(hint,)))
+  self.assertIn('Meldungen bestätigt',page.select_one('[data-history-run="messages-older"]').get_text())
+
+ def test_follow_up_counts_only_verified_comparisons_across_full_history(self):
+  pid=self.history_project('message-history')
+  self.history_run(pid,'message-anchor')
+  self.history_change(pid,'message-anchor','Inhalt geändert',relevance='relevant')
+  evidence={'prior_successful_runs':1,'observations':[{'prior_snapshot_available':True}],'agent':{'complete':True}}
+  for i in range(101):
+   rid='message-quiet-'+str(i)
+   self.history_run(pid,rid,index=i+1)
+   save_json(DATA/'artifacts'/rid/'evidence.json',evidence)
+  for i,status in enumerate(('partial','failed','success','success','cancelled','queued','running'),start=110):
+   rid='message-state-'+str(i)
+   self.history_run(pid,rid,status,finished=status not in ('running','queued'),index=i)
+   if i==113:
+    self.history_change(pid,rid,'Inhalt geändert',relevance='uncertain')
+  page=BeautifulSoup(self.client.get('/projects/'+pid).content,'html.parser')
+  text=page.select_one('[data-follow-up]').get_text(' ',strip=True)
+  for label in ('101 Prüfungen ohne weitere Änderungen','1 unvollständige Prüfung','1 fehlgeschlagene Prüfung',
+                '1 Prüfung ohne eindeutiges Vergleichsergebnis','1 Prüfung mit ungeklärter Änderung'):
+   self.assertIn(label,text)
+  self.assertEqual(page.select_one('[data-follow-up] a')['href'],'/runs/message-anchor')
+  self.assertEqual(len(page.select('#project-history tr[data-history-run]')),109)
+  self.assertFalse(page.select_one('#project-history').has_attr('open'))
 
  def test_dashboard_prioritizes_running_checks_and_exposes_confirmed_change_dates(self):
   recent=self.history_project('sort-recent')
@@ -153,7 +264,7 @@ class UI(unittest.TestCase):
    self.history_run(pid,rid,index=index)
    archive({'id':pid},rid,'https://example.org','page',text.encode(),text)
   links=self.history_links(pid)
-  self.assertEqual(links['history-unchanged'].get_text(strip=True),'Keine Änderung erkannt')
+  self.assertEqual(links['history-unchanged'].get_text(strip=True),'Kein eindeutiges Vergleichsergebnis')
   self.assertEqual(links['history-changed'].get_text(strip=True),'Änderungen erkannt')
   import attention
   self.assertEqual(attention.summary(pid)['attention_count'],1)
@@ -174,7 +285,7 @@ class UI(unittest.TestCase):
    self.history_change(pid,rid,kind,previous,relevance)
   links=self.history_links(pid)
   for name in ('initial','technical','visual','irrelevant'):
-   self.assertEqual(links['history-filter-'+name].get_text(strip=True),'Keine Änderung erkannt')
+   self.assertEqual(links['history-filter-'+name].get_text(strip=True),'Kein eindeutiges Vergleichsergebnis')
   self.assertEqual(links['history-filter-relevant'].get_text(strip=True),'Änderung noch unklar')
 
  def test_07_history_never_claims_no_change_for_unfinished_or_failed_checks(self):
@@ -192,7 +303,7 @@ class UI(unittest.TestCase):
   for name,status,finished,changed,label in scenarios:
    link=links['history-state-'+name]
    self.assertEqual(link.get_text(strip=True),label)
-   self.assertNotEqual(link.get_text(strip=True),'Keine Änderung erkannt')
+   self.assertNotEqual(link.get_text(strip=True),'Keine Änderungen erkannt')
 
  def test_08_binary_file_change_directly_reaches_dashboard_and_history(self):
   import attention
@@ -226,8 +337,8 @@ class UI(unittest.TestCase):
   self.assertEqual(response.json(),{'id':pid,'attention_count':0,'notice_count':0,'review_through':''})
   self.assertEqual(attention.summary(pid)['attention_count'],0)
   card=BeautifulSoup(self.client.get('/').text,'html.parser').select_one('[data-project-id="'+pid+'"]')
-  self.assertIsNone(card.select_one('.change-pill'))
-  self.assertIsNone(card.select_one('[data-review-form]'))
+  self.assertIsNone(card.select_one('.change-pill:not([hidden])'))
+  self.assertIsNone(card.select_one('[data-review-form]:not([hidden])'))
   self.assertEqual(self.history_links(pid)['file-version-after'].get_text(strip=True),'Änderungen erkannt')
 
  def test_09_technical_uncertainty_and_visual_relevance_do_not_escalate(self):
@@ -248,7 +359,7 @@ class UI(unittest.TestCase):
   card=BeautifulSoup(self.client.get('/').text,'html.parser').select_one('[data-project-id="'+pid+'"]')
   self.assertEqual(card['data-attention'],'0')
   for run_id,link in self.history_links(pid).items():
-   self.assertEqual(link.get_text(strip=True),'Änderung noch unklar' if run_id.endswith('-uncertain') else 'Keine Änderung erkannt')
+   self.assertEqual(link.get_text(strip=True),'Änderung noch unklar' if run_id.endswith('-uncertain') else 'Kein eindeutiges Vergleichsergebnis')
   self.assertEqual(attention.priority('Datei technisch geändert'),'notice')
   self.assertEqual(attention.priority('Datei technisch geändert',{'ai_assessment':{'relevance':'relevant '}}),'notice')
   self.assertEqual(attention.priority('Inhalt geändert'),'attention')
@@ -273,7 +384,7 @@ class UI(unittest.TestCase):
   execute('UPDATE changes SET evidence=? WHERE id=?',(json.dumps(evidence),cid))
   return cid
 
- def test_11_old_open_finding_precedes_latest_unchanged_report_and_is_not_duplicated(self):
+ def test_11_old_open_finding_follows_latest_report_and_is_not_duplicated(self):
   pid=self.history_project('prominent-old-finding')
   old,new='prominent-old-run','prominent-new-run'
   self.history_run(pid,old,index=0);self.history_run(pid,new,index=1)
@@ -284,22 +395,26 @@ class UI(unittest.TestCase):
   execute('UPDATE runs SET summary=? WHERE id=?',('Keine neue Änderung in der letzten Prüfung.',new))
   page=BeautifulSoup(self.client.get('/projects/'+pid).text,'html.parser')
   block=page.select_one('[data-relevant-findings]')
-  self.assertIsNotNone(block);self.assertEqual(block.name,'section')
-  self.assertTrue(block.h2.get_text(strip=True).startswith('Offene Änderungen'))
+  self.assertIsNotNone(block);self.assertEqual((block.name,block['id']),('details','changes'))
+  self.assertFalse(block.has_attr('open'))
+  stamp=one('SELECT finished FROM runs WHERE id=?',(old,))['finished']
+  local_date=datetime.fromisoformat(stamp).astimezone(TZ).strftime('%d.%m.%Y')
+  self.assertEqual(block.select_one(':scope > summary.filter.has-changes').get_text(strip=True),'1 Meldung vom '+local_date+' noch zu bestätigen')
   finding=block.select_one('[data-finding-id="'+cid+'"]')
   self.assertIn(reason,finding.get_text())
-  self.assertIsNone(finding.find_parent('details'))
+  self.assertIs(finding.find_parent('details'),block)
+  self.assertIsNotNone(block.select_one('.finding-groups form button'))
   self.assertEqual(finding.select_one('time')['datetime'],one('SELECT finished FROM runs WHERE id=?',(old,))['finished'])
   self.assertIsNotNone(finding.select_one('a[href="/runs/'+old+'"]'))
   self.assertIsNotNone(finding.select_one('a[href="https://example.org"]'))
   latest=page.select_one('[data-latest-summary]')
   self.assertEqual(latest.h2.get_text(strip=True),'Letzte Prüfung')
   self.assertIn('Keine neue Änderung',latest.get_text())
-  self.assertEqual(page.select('[data-relevant-findings],[data-latest-summary]'),[block,latest])
+  self.assertEqual(page.select('[data-relevant-findings],[data-latest-summary]'),[latest,block])
   details=page.select_one('[data-change-notices]')
   self.assertFalse(details.has_attr('open'))
   self.assertIn(notice,details.get_text());self.assertNotIn(reason,details.get_text())
-  self.assertEqual(len(page.select('form[action="/projects/'+pid+'/review"]')),1)
+  self.assertEqual({tag['value'] for tag in page.select('form[action="/projects/'+pid+'/review"] input[name=scope]')},{'attention','notice'})
 
  def test_12_notice_only_and_irrelevant_findings_are_not_promoted(self):
   pid=self.history_project('prominent-notices-only');rid='prominent-notice-run'
@@ -351,7 +466,7 @@ class UI(unittest.TestCase):
    self.assertEqual(block.select('img,script,[onerror],a[href^="javascript:"]'),[])
    self.assertIsNotNone(block.select_one('a[href="/runs/'+rid+'"]'))
 
- def test_15_more_than_fifty_relevant_findings_are_all_visible(self):
+ def test_15_more_than_fifty_relevant_findings_are_all_listed(self):
   pid=self.history_project('prominent-complete-list');rid='prominent-many-run'
   self.history_run(pid,rid)
   identifiers=[self.reasoned_change(pid,rid,'Belegte fachliche Änderung Nummer '+str(index)+'.') for index in range(51)]
@@ -360,7 +475,11 @@ class UI(unittest.TestCase):
    block=page.select_one('[data-relevant-findings]')
    self.assertEqual({r['data-finding-id'] for r in block.select('[data-finding-id]')},set(identifiers))
    self.assertIn('Änderung Nummer 50.',block.get_text())
-   self.assertTrue(all(r.find_parent('details') is None for r in block.select('[data-finding-id]')))
+   if route.startswith('/projects/'):
+    self.assertEqual(block.summary.get_text(strip=True),'51 Meldungen aus dieser Prüfung noch zu bestätigen')
+    self.assertTrue(all(r.find_parent('details') is block for r in block.select('[data-finding-id]')))
+   else:
+    self.assertTrue(all(r.find_parent('details') is None for r in block.select('[data-finding-id]')))
 
  def test_16_visible_acknowledgement_cutoff_keeps_a_later_finding_open(self):
   import attention

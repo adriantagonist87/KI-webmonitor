@@ -153,7 +153,9 @@ class GlobalFilesUI(unittest.TestCase):
         self.assertEqual(form.get('method', '').lower(), 'get')
         self.assertEqual(form.get('action'), '/files')
         self.assertIsNotNone(form.select_one('input[name=q]'))
-        self.assertEqual(page.select_one('[data-files-zip]')['href'], '/files/download-all.zip')
+        dialog = page.find(id=page.select_one('[data-files-zip]')['aria-controls'])
+        self.assertEqual(dialog.form['action'], '/files/download-all.zip')
+        self.assertEqual(dialog.select_one('[autofocus]').get_text(strip=True), 'Nein')
 
     def test_02_default_order_uses_observed_version_not_latest_download(self):
         rows = self.file_rows(self.page())
@@ -214,6 +216,65 @@ class GlobalFilesUI(unittest.TestCase):
                 self.assertEqual(link, {'q': ['csv'], 'sort': ['size'],
                                         'direction': ['desc' if direction == 'asc' else 'asc']})
 
+    def test_column_filters_match_visible_bytes_and_zip_contents(self):
+        import document_names
+        row = store.one('SELECT * FROM snapshots WHERE id=?', (self.b_repeat,))
+        document_names._persist(row, {'source':'first_page','text':'Neue technische Richtlinie'})
+        size_mb = f'{len(self.raw_b) / 1_000_000:.6f}'
+        filters = dict(tag='aR?eit', project='büro*alpha', type='PDF', version='current',
+                       name='rIcht*20?6.pDf', document_name='RICHT tech*', size_min=size_mb,
+                       size_max=size_mb.replace('.', ','), date_from='2026-01-03', date_to='2026-01-03',
+                       q='Fachautor')
+        page = self.page(**filters)
+        self.assertEqual([r['data-file-id'] for r in self.file_rows(page)], [self.b_repeat])
+        self.assertEqual(page.select_one('[data-size-total]')['title'], f'{len(self.raw_b)} Byte')
+        response = self.client.get(page.select_one('[data-filtered-zip]')['href'])
+        self.assertEqual(response.status_code, 200)
+        with zipfile.ZipFile(BytesIO(response.content)) as archive:
+            entries = json.loads(archive.read('dateien.json'))['documents']
+            self.assertEqual([entry['snapshot_id'] for entry in entries], [self.b_repeat])
+            self.assertEqual(archive.read(entries[0]['filename']), self.raw_b)
+            self.assertEqual(len(archive.namelist()), 2)
+        for key, value in dict(tag='Privat', project='Bau', type='CSV', version='previous',
+                               name='gemeinsam', document_name='fehlend', size_min=str(len(self.raw_b)),
+                               date_from='2026-01-04').items():
+            different = {**filters, key:value}
+            if key == 'size_min':
+                del different['size_max']
+            if key == 'date_from':
+                del different['date_to']
+            with self.subTest(key=key):
+                empty = self.page(**different)
+                self.assertFalse(self.file_rows(empty))
+                self.assertEqual(empty.select_one('[data-size-total]')['title'], '0 Byte')
+                self.assertIsNone(empty.select_one('[data-filtered-zip]'))
+                self.assertEqual(self.client.get('/files/download-filtered.zip', params=different).status_code, 404)
+
+    def test_filtered_zip_keeps_both_names_for_identical_files_in_one_project(self):
+        self.document('alpha', 'https://example.org/Wartung-Kopie.csv', self.raw_csv, 8, extension='csv')
+        page = self.page(project='Alpha', type='CSV')
+        self.assertEqual(len(self.file_rows(page)), 2)
+        self.assertEqual(page.select_one('[data-size-total]')['title'], f'{2 * len(self.raw_csv)} Byte')
+        response = self.client.get(page.select_one('[data-filtered-zip]')['href'])
+        with zipfile.ZipFile(BytesIO(response.content)) as archive:
+            names = [name for name in archive.namelist() if name.endswith('.csv')]
+            self.assertEqual({PurePosixPath(name).name for name in names}, {'Wartung.csv', 'Wartung-Kopie.csv'})
+            self.assertTrue(all(archive.read(name) == self.raw_csv for name in names))
+
+    def test_date_uses_displayed_local_day_and_sum_counts_every_visible_row(self):
+        store.execute('UPDATE snapshots SET captured=? WHERE id=?', ('2026-01-03T23:30:00+00:00', self.csv))
+        self.assertEqual([r['data-file-id'] for r in self.file_rows(self.page(date_from='2026-01-04'))], [self.csv])
+        self.assertNotIn(self.csv, [r['data-file-id'] for r in self.file_rows(self.page(date_to='2026-01-03'))])
+        self.assertEqual(self.page().select_one('[data-size-total]')['title'],
+                         f'{len(self.raw_a)*2 + len(self.raw_b) + len(self.raw_csv)} Byte')
+        for params in ({'size_min':'2', 'size_max':'1'}, {'size_max':'0.0000001'}, {'size_min':'-1'},
+                       {'date_from':'2026-02-29'}, {'date_from':'2026-05-02', 'date_to':'2026-05-01'},
+                       {'type':'weird'}, {'version':'bad'}):
+            for path in ('/files', '/files/download-filtered.zip'):
+                with self.subTest(path=path, params=params):
+                    self.assertEqual(self.client.get(path, params=params).status_code, 400)
+        self.assertEqual(self.client.get('/files/download-filtered.zip').status_code, 400)
+
     def test_06_expired_missing_and_unsafe_originals_are_not_listed_or_downloaded(self):
         secret = store.SECRETS.read_bytes()
         unsafe = self.document('alpha', 'https://example.org/unsafe.pdf', secret, 8,
@@ -244,7 +305,7 @@ class GlobalFilesUI(unittest.TestCase):
         self.assertEqual(links[-1]['aria-current'], 'page')
 
     def test_08_zip_ignores_filter_deduplicates_shared_originals_and_keeps_other_types(self):
-        response = self.client.get('/files/download-all.zip', params={'q': 'NO-MATCH-THIS-MUST-NOT-FILTER-ZIP'})
+        response = self.client.get('/files/download-all.zip', params={'include_previous':'1', 'q': 'NO-MATCH-THIS-MUST-NOT-FILTER-ZIP'})
         self.assertEqual(response.status_code, 200)
         self.assertTrue(response.content.startswith(b'PK'))
         self.assertIn('attachment', response.headers['content-disposition'])
@@ -271,6 +332,63 @@ class GlobalFilesUI(unittest.TestCase):
             self.assertIn('Privat Bau', manifest)
             self.assertNotIn('SNAPSHOT-CONTENT-ONLY-997', manifest)
             self.assertNotIn('PROMPT-ONLY-NOT-CATALOGUED-813', manifest)
+
+    def test_full_zip_defaults_to_current_and_filtered_zip_can_select_previous_only(self):
+        for path, expected in [
+                ('/files/download-all.zip', {self.b_repeat, self.csv, self.shared}),
+                ('/files/download-all.zip?include_previous=0', {self.b_repeat, self.csv, self.shared}),
+                ('/files/download-all.zip?include_previous=1', {self.a, self.b_repeat, self.csv, self.shared}),
+                ('/files/download-filtered.zip?version=previous', {self.a})]:
+            with self.subTest(path=path):
+                response = self.client.get(path)
+                with zipfile.ZipFile(BytesIO(response.content)) as archive:
+                    docs = json.loads(archive.read('dateien.json'))['documents']
+                    self.assertEqual({r['snapshot_id'] for r in docs}, expected)
+                    for row in docs:
+                        if row['snapshot_id'] == self.b_repeat:
+                            self.assertEqual(PurePosixPath(row['filename']).name, 'Richtlinie Berlin 2026.pdf')
+
+    def test_export_dates_are_bound_to_the_version_and_written_to_zip_headers(self):
+        from datetime import timedelta
+        import struct
+        from document_metadata import extract_document_metadata
+        for sid, raw, header in [(self.a, self.raw_a, 'Wed, 20 Aug 2025 22:30:01 GMT'),
+                                 (self.b, self.raw_b, 'Thu, 18 Dec 2025 22:30:03 GMT')]:
+            path, _ = self.hash_record(sid, 'changed')
+            record = store.read_json(path)
+            record['document_metadata'] = extract_document_metadata(raw, '.pdf', {'Last-Modified':header})
+            store.save_json(path, record)
+        # Latest capture of edition B has an unrelated hash in its sidecar.
+        path, _ = self.hash_record(self.b_repeat, 'unchanged')
+        store.save_json(path, {**record, 'source_sha256':store.digest(b'other'),
+                               'document_metadata':extract_document_metadata(self.raw_b, '.pdf',
+                                   {'Last-Modified':'Fri, 19 Dec 2025 22:30:03 GMT'})})
+        data = self.client.get('/files/download-all.zip?include_previous=1').content
+        with zipfile.ZipFile(BytesIO(data)) as archive:
+            docs = {r['snapshot_id']:r for r in json.loads(archive.read('dateien.json'))['documents']}
+            for sid, modified, origin in [
+                    (self.a, '2025-08-20T22:30:01+00:00', 'HTTP Last-Modified'),
+                    (self.b_repeat, '2025-12-18T22:30:03+00:00', 'HTTP Last-Modified'),
+                    (self.shared, '2025-12-01T08:00:00+00:00', 'Dokumentmetadaten'),
+                    (self.csv, '2026-01-04T08:00:00+00:00', 'Im Webmonitor erfasster Versionsstand')]:
+                row = docs[sid]
+                self.assertEqual((row['modified_at'], row['modified_at_source']), (modified, origin))
+                info = archive.getinfo(row['filename'])
+                fields = BytesIO(info.extra)
+                while header := fields.read(4):
+                    tag, length = struct.unpack('<HH',header)
+                    value = fields.read(length)
+                    if tag == 10:
+                        reserved, attr, size, mtime, _, ctime = struct.unpack('<IHHQQQ',value)
+                        self.assertEqual((reserved, attr, size), (0, 1, 24))
+                        break
+                else:
+                    self.fail('NTFS-Zeitstempel fehlen')
+                epoch = datetime(1601,1,1,tzinfo=timezone.utc)
+                self.assertEqual((epoch+timedelta(microseconds=mtime//10)).isoformat(), modified)
+                self.assertEqual((epoch+timedelta(microseconds=ctime//10)).isoformat(), row['created_at'])
+                self.assertEqual(row['created_at'], row['first_seen_at'])
+                self.assertEqual(info.date_time[:5], datetime.fromisoformat(modified).astimezone(store.TZ).timetuple()[:5])
 
     def test_09_metadata_is_escaped_and_reading_routes_do_not_modify_history(self):
         title = '<img src=x onerror="document.attack=1">'

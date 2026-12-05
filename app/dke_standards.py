@@ -8,6 +8,7 @@ from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
 from bs4 import BeautifulSoup
 import httpx
 
+from dke_numbers import DRAFT, SERIES, selected_type
 import retry_jobs
 import site_safety
 import store
@@ -28,9 +29,21 @@ PERIODS = {
 EDITION = re.compile(r'(.+?)\s*:\s*([0-9]{4}-(?:0[1-9]|1[0-2]))')
 PRESTANDARD = re.compile(r'\bVDE\s+V\s+(?=[0-9])', re.IGNORECASE)
 
+# Apply the current project setting when reading findings from older acquisitions too.
+# Only fixed application constants appear in this SQL expression.
+VISIBLE_CHANGES = f"""(SELECT change.* FROM changes AS change JOIN projects AS owner ON owner.id=change.project_id
+    WHERE owner.dke_vde_only=0 OR owner.url NOT IN ('{SOURCE}','{ORIGIN + PAGE_PATH}')
+       OR (change.kind IN ('{CHANGE_KIND}','{PRESTANDARD_KIND}')
+           AND dke_publication_type(json_extract(change.evidence,'$.publication.number'),
+                                    json_extract(change.evidence,'$.publication.document_type')) IS NOT NULL))"""
+
 
 def matches(url):
     return url in (SOURCE, ORIGIN + PAGE_PATH)
+
+
+def default_vde_filter(name, url):
+    return matches(url) and bool(re.fullmatch(r'DKE\s*[-–—]\s*VDE\s+Arbeitsergebnisse', name.strip(), re.I))
 
 
 def table_urls(html):
@@ -81,7 +94,7 @@ def parse_table(html, period):
         if len(cells) != 3:
             raise RuntimeError('DKE-Ergebnistabelle enthält eine unvollständige Normzeile.')
         name, committee, title = (' '.join(cell.get_text(' ', strip=True).split()) for cell in cells)
-        if re.match(r'^E\s+(?:DIN|VDE)\b', name):
+        if DRAFT.search(unicodedata.normalize('NFKC', name)):
             continue
         match = EDITION.fullmatch(name)
         if not match or not title:
@@ -147,7 +160,91 @@ def line(record):
     return f"- **{record['document_type']}** · [{citation}]({record['url']}) · {markdown(record['title'])}{committee}"
 
 
+def format_summary(month, monthly, added, baseline, vde_only):
+    noun = 'Veröffentlichung' if len(monthly) == 1 else 'Veröffentlichungen'
+    scope = ('in den VDE-Reihen ' + ', '.join(prefix + 'xx' for prefix in SERIES)
+             if vde_only else 'in der DKE-Kategorie „Norm“')
+    summary = [f"**{month} · {len(monthly)} {noun}** {scope}."]
+    prestandards = sum(record['document_type'] == 'Vornorm' for record in monthly)
+    if prestandards:
+        label = 'Vornorm' if prestandards == 1 else 'Vornormen'
+        summary[0] += f' Darunter {prestandards} {label}.'
+    if baseline:
+        summary.append('Ausgangsstand erfasst. Bereits gelistete Ausgaben lösen keine Meldung aus.')
+    elif not added:
+        summary.insert(0, 'Seit der letzten Prüfung ist keine passende Norm oder Vornorm hinzugekommen.'
+                       if vde_only else 'Seit der letzten Prüfung ist keine Norm oder Vornorm hinzugekommen.')
+    if vde_only:
+        for kind, plural in [('Norm', 'Normen'), ('Vornorm', 'Vornormen')]:
+            new = [r for r in added if r['document_type'] == kind]
+            stock = [r for r in monthly if r['document_type'] == kind]
+            heading = f'{plural} im Ausgangsstand' if baseline else f'Neue gültige {plural}'
+            summary.append('### ' + heading)
+            if new:
+                summary.append('\n'.join(map(line, new)))
+            elif not baseline:
+                summary.append(f'Keine neuen {plural}.')
+            elif not stock:
+                summary.append(f'Keine passenden {plural} im aktuellen Monat.')
+            if stock:
+                summary.append(f'<details>\n<summary>{plural} im Monatsbestand ({len(stock)})</summary>\n\n'
+                               + '\n'.join(map(line, stock)) + '\n\n</details>')
+    else:
+        if added:
+            summary.append('### Neu erfasste Ausgaben\n\n' + '\n'.join(map(line, added)))
+        if monthly:
+            summary.append('<details>\n<summary>Alle Einträge im aktuellen Monat</summary>\n\n'
+                           + '\n'.join(map(line, monthly)) + '\n\n</details>')
+        else:
+            summary.append('Die Monatsabfrage war erfolgreich und lieferte keine Einträge.')
+    return '\n\n'.join(summary)
+
+
+def selected_publications(records):
+    selected = []
+    for record in records:
+        kind = selected_type(record['number'], record.get('document_type'))
+        if kind:
+            selected.append({**record, 'document_type': kind})
+    return selected
+
+
+def filtered_report(connection, run, snapshot):
+    """Project a saved DKE index into the current filter without changing the historical evidence."""
+    unavailable = 'Für diese archivierte Prüfung ist keine belegte VDE-Monatsliste verfügbar.'
+    if not snapshot:
+        return unavailable, []
+    try:
+        index = json.loads(snapshot['text'][len(INDEX):])
+        month = index['month']
+        publications = {edition_key(r): r for r in index['publications']}
+        if 'monthly_keys' in index:
+            monthly = [publications[k] for k in index['monthly_keys']]
+        else:
+            # Old indexes contain the union of three tables, including quarter-only records.
+            # Recover exact monthly membership and order from the original monthly disclosure.
+            from report_render import render_report
+            soup = BeautifulSoup(render_report(run['summary']), 'html.parser')
+            by_link = {(r['url'], r['number'] + ':' + r['edition']): r for r in publications.values()}
+            monthly = [by_link[a['href'], a.get_text(strip=True)] for a in soup.select('details li a[href]')]
+        if len(monthly) != index['counts']['month'] or any(r['edition'] != month for r in monthly):
+            return unavailable, []
+        added = [json.loads(row[0]) for row in connection.execute(f"""
+            SELECT json_extract(evidence,'$.publication') FROM {VISIBLE_CHANGES}
+            WHERE run_id=? AND kind IN (?,?) ORDER BY detected,id""",
+            (run['id'], CHANGE_KIND, PRESTANDARD_KIND))]
+        baseline = index.get('baseline', any(paragraph.startswith('Ausgangsstand erfasst.')
+                                             for paragraph in (run['summary'] or '').split('\n\n')))
+        summary = format_summary(month, selected_publications(monthly), selected_publications(added), baseline, True)
+        return summary, selected_publications(publications.values())
+    except (KeyError, TypeError, ValueError):
+        return unavailable, []
+
+
 def record_run(project, rid, month, tables):
+    vde_only = project['dke_vde_only']
+    if vde_only:
+        tables = {period: selected_publications(records) for period, records in tables.items()}
     # Prefer the exact monthly source when quarterly metadata differs.
     observed = {edition_key(r): r for period in reversed(PERIODS) for r in tables[period] if r['edition'] <= month}
     monthly = {edition_key(r): r for r in tables['month']}
@@ -165,7 +262,8 @@ def record_run(project, rid, month, tables):
         since = previous.get('baseline_month', month)
         added = []
         archive = INDEX + json.dumps({
-            'month': month, 'baseline_month': since, 'seen': sorted(seen | observed.keys()),
+            'month': month, 'monthly_keys': list(monthly), 'baseline': prior is None,
+            'baseline_month': since, 'seen': sorted(seen | observed.keys()),
             'counts': counts, 'future_excluded': future,
             'publications': [observed[key] for key in sorted(observed)],
         }, ensure_ascii=False)
@@ -188,25 +286,11 @@ def record_run(project, rid, month, tables):
                      json.dumps(evidence, ensure_ascii=False), store.digest(INDEX + key)))
                 if result.rowcount:
                     added.append(record)
-        summary = [f"**{month} · {len(monthly)} Veröffentlichungen** in der DKE-Kategorie „Norm“."]
-        prestandards = sum(record['document_type'] == 'Vornorm' for record in monthly.values())
-        if prestandards:
-            label = 'Vornorm' if prestandards == 1 else 'Vornormen'
-            summary[0] += f' Darunter {prestandards} {label}.'
-        if not prior:
-            summary.append('Ausgangsstand erfasst. Bereits gelistete Ausgaben lösen keine Meldung aus.')
-        elif added:
-            summary.append('### Neu erfasste Ausgaben\n\n' + '\n'.join(map(line, added)))
-        else:
-            summary.insert(0, 'Seit der letzten Prüfung ist keine Norm oder Vornorm hinzugekommen.')
-        if monthly:
-            summary.append('<details>\n<summary>Alle Einträge im aktuellen Monat</summary>\n\n'
-                           + '\n'.join(map(line, monthly.values())) + '\n\n</details>')
-        else:
-            summary.append('Die Monatsabfrage war erfolgreich und lieferte keine Einträge.')
-        if not retry_jobs.finish_run(rid, 'success', summary='\n\n'.join(summary), finished=stamp, connection=connection):
+        summary = format_summary(month, list(monthly.values()), added, prior is None, vde_only)
+        if not retry_jobs.finish_run(rid, 'success', summary=summary, finished=stamp, connection=connection):
             raise RuntimeError('DKE-Prüfung wurde bereits beendet.')
-    store.event(rid, f"DKE-Monat: {len(monthly)} · Quartal: {counts['quarter']} · Vorquartal: {counts['previous_quarter']} · "
+    prefix = 'DKE-Nummernfilter · Monat' if vde_only else 'DKE-Monat'
+    store.event(rid, f"{prefix}: {len(monthly)} · Quartal: {counts['quarter']} · Vorquartal: {counts['previous_quarter']} · "
                      f"künftige Ausgaben übersprungen: {future} · neu: {len(added)}.")
 
 

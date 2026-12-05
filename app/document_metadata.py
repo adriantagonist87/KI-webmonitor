@@ -11,6 +11,7 @@ import re
 from zoneinfo import ZoneInfo
 
 from pypdf import PdfReader
+from document_types import MAX_ORIGINAL_BYTES
 
 
 HTTP_HEADER_NAMES = ('last-modified', 'etag', 'content-type', 'content-length')
@@ -188,7 +189,7 @@ def extract_document_metadata(raw, suffix, http_headers):
     dates = {'creation_date':pdf_date(None), 'modification_date':pdf_date(None)}
     result['pdf'] = dates
     try:
-        if not isinstance(raw, bytes) or not raw or len(raw) > 30 * 1024**2:
+        if not isinstance(raw, bytes) or not raw or len(raw) > MAX_ORIGINAL_BYTES:
             raise ValueError('Invalid bounded PDF')
         reader = PdfReader(io.BytesIO(raw), strict=False)
         if reader.is_encrypted and not reader.decrypt(''):

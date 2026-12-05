@@ -8,6 +8,10 @@ from pathlib import PurePosixPath
 from urllib.parse import urlsplit
 
 
+MAX_ORIGINAL_MIB = 50
+MAX_ORIGINAL_BYTES = MAX_ORIGINAL_MIB * 1024**2
+
+
 MEDIA = {
     '.pdf': 'application/pdf',
     '.doc': 'application/msword', '.dot': 'application/msword',

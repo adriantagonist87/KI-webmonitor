@@ -18,6 +18,8 @@ os.environ['DATA_DIR']=scratch.name
 import store
 import engine
 import change_review
+import document_files
+from document_types import MAX_ORIGINAL_BYTES, MAX_ORIGINAL_MIB
 import relevance_review
 import attention
 
@@ -29,6 +31,12 @@ class Context:
     def __init__(self):
         self.cookies=AsyncMock(return_value=[{'name':'session','value':'PRIVATE_SESSION_CANARY'}])
         self.pages=[type('Page',(),{'evaluate':AsyncMock(return_value='Test Browser')})()]
+
+
+class InterruptedStream(httpx.AsyncByteStream):
+    async def __aiter__(self):
+        yield b'%PDF-1.7 partial'
+        raise httpx.RemoteProtocolError('incomplete response body')
 
 
 class DocumentHashChecks(unittest.IsolatedAsyncioTestCase):
@@ -97,6 +105,30 @@ class DocumentHashChecks(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.info(after)['document_metadata']['http']['etag'],'two')
         self.assertEqual(self.info(after)['document_metadata']['http']['last_modified']['status'],'exact')
 
+    async def test_interrupted_transfer_restarts_and_compares_only_the_complete_file(self):
+        raw = b'%PDF-1.7\ncomplete original'
+        before = await self.download(raw)
+        self.responses.append((200, InterruptedStream(), {'content-type':'application/pdf'}))
+        with patch.object(engine.asyncio, 'sleep', new_callable=AsyncMock) as sleep:
+            after = await self.download(raw)
+        sleep.assert_awaited_once_with(3)
+        self.assertEqual([str(req.url) for req in self.requests], [SOURCE] * 3)
+        self.assertEqual(after['sha256'], before['sha256'])
+        self.assertEqual(self.info(after)['comparison_status'], 'unchanged')
+        self.assertEqual(store.rows('SELECT id FROM changes'), [])
+
+    async def test_three_interrupted_downloads_leave_no_snapshot(self):
+        rid = 'interrupted-transfer'
+        self.run_row(rid)
+        self.responses.extend((200, InterruptedStream(), {'content-type':'application/pdf'}) for _ in range(3))
+        with patch.object(engine.asyncio, 'sleep', new_callable=AsyncMock) as sleep:
+            with self.assertRaisesRegex(RuntimeError, 'nach drei Abrufversuchen nicht vollständig übertragen'):
+                await engine.download_document(self.context, self.project, rid, SOURCE, ['source.test'])
+        self.assertEqual([call.args for call in sleep.await_args_list], [(3,), (6,)])
+        self.assertEqual(len(self.requests), 3)
+        self.assertEqual(store.rows('SELECT id FROM snapshots'), [])
+        self.assertEqual(store.rows('SELECT id FROM changes'), [])
+
     async def test_03_same_url_different_bytes_is_relevant_without_model_gate(self):
         before=await self.download(b'%PDF-1.7\nversion 1')
         after=await self.download(b'%PDF-1.7\nversion 2')
@@ -150,12 +182,23 @@ class DocumentHashChecks(unittest.IsolatedAsyncioTestCase):
                 await engine.download_document(self.context,self.project,rid,SOURCE,['source.test'])
         self.assertEqual(len(self.requests),2);self.assertEqual(store.rows('SELECT * FROM snapshots'),[])
 
-    async def test_08_30_mib_limit_is_checked_for_header_and_actual_stream(self):
-        with self.assertRaisesRegex(ValueError,'30 MB'):
-            await self.download(b'small',headers={'content-length':str(30*1024**2+1)})
-        with self.assertRaisesRegex(ValueError,'30 MB'):
-            await self.download(b'x'*(30*1024**2+1))
+    async def test_08_limit_is_checked_for_header_and_actual_stream(self):
+        with self.assertRaisesRegex(ValueError,f'{MAX_ORIGINAL_MIB} MiB'):
+            await self.download(b'small',headers={'content-length':str(MAX_ORIGINAL_BYTES+1)})
+        with self.assertRaisesRegex(ValueError,f'{MAX_ORIGINAL_MIB} MiB'):
+            await self.download(b'x'*(MAX_ORIGINAL_BYTES+1))
         self.assertEqual(store.rows('SELECT * FROM snapshots'),[])
+
+    async def test_original_at_size_limit_is_archived_verified_and_downloadable(self):
+        before = await self.download(b'%PDF-1.7\nprevious original')
+        size = MAX_ORIGINAL_BYTES
+        raw = b'%PDF-1.7\n' + b'x'*(size-9)
+        with patch.object(engine, 'extract_document_metadata', return_value={}):
+            after = await self.download(raw, headers={'content-length':str(size)})
+        self.assertEqual(self.info(after)['previous_snapshot_id'],before['id'])
+        change = store.one('SELECT id FROM changes WHERE current_id=?',(after['id'],))
+        self.assertTrue(change_review.review_document_hash_change(change['id'])['originals_verified'])
+        self.assertEqual(document_files.get_file(after['id'])['size'],size)
 
     async def test_09_http_failure_cannot_produce_a_successful_original(self):
         for code in (401,404,500):
@@ -266,8 +309,8 @@ class DocumentHashChecks(unittest.IsolatedAsyncioTestCase):
         objects=store.DATA/'artifacts/objects'
         before=set(objects.iterdir()) if objects.exists() else set()
         rid='interrupted-stream';self.run_row(rid)
-        self.responses.append((200,Interrupted(),{'content-type':'application/pdf'}))
-        with self.assertRaises(httpx.ReadError):
+        self.responses.extend((200,Interrupted(),{'content-type':'application/pdf'}) for _ in range(3))
+        with patch.object(engine.asyncio, 'sleep', new_callable=AsyncMock), self.assertRaises(httpx.ReadError):
             await engine.download_document(self.context,self.project,rid,SOURCE,['source.test'])
         self.assertEqual(store.rows('SELECT * FROM snapshots'),[])
         self.assertEqual(store.rows('SELECT * FROM changes'),[])

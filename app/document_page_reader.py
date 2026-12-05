@@ -11,6 +11,8 @@ import tempfile
 
 SOCKET = '/run/kiwm-page-reader/reader.sock'
 MAX_FILE_BYTES = 30 * 1024**2
+MAX_COMPARE_FILE_BYTES = 50 * 1024**2
+MAX_COMPARE_TEXT_BYTES = 3 * 1024**2
 MAX_TEXT_BYTES = 48_000
 FILTERS = {
     **dict.fromkeys(('.doc', '.dot', '.docx', '.dotx', '.odt', '.rtf', '.txt', '.xml'), 'writer'),
@@ -34,7 +36,7 @@ def run_command(args, timeout):
             raise
 
 
-def read_first_page(original, suffix, folder):
+def read_first_page(original, suffix, folder, *, full_text=False):
     if suffix != '.pdf':
         profile = folder / 'profile'
         (profile / 'user').mkdir(parents=True)
@@ -45,15 +47,28 @@ def read_first_page(original, suffix, folder):
             '<prop oor:name="MacroSecurityLevel" oor:op="fuse"><value>3</value></prop>'
             '<prop oor:name="DisableMacrosExecution" oor:op="fuse"><value>true</value></prop>'
             '</item></oor:items>', encoding='utf-8')
-        export = json.dumps({'PageRange': {'type': 'string', 'value': '1'}}, separators=(',', ':'))
+        export = '' if full_text else ':' + json.dumps({'PageRange': {'type': 'string', 'value': '1'}}, separators=(',', ':'))
         args = ['soffice', '-env:UserInstallation=' + profile.as_uri(), '--headless',
                 '--nologo', '--norestore', '--nodefault', '--convert-to',
-                f'pdf:{FILTERS[suffix]}_pdf_Export:{export}', '--outdir', str(folder), str(original)]
-        if not run_command(args, timeout=30):
+                f'pdf:{FILTERS[suffix]}_pdf_Export{export}', '--outdir', str(folder), str(original)]
+        if not run_command(args, timeout=90 if full_text else 30):
             return {'status': 'unreadable'}
         original = original.with_suffix('.pdf')
         if not original.is_file():
             return {'status': 'unreadable'}
+
+    if full_text:
+        output = folder / 'pages.txt'
+        if not run_command(['pdftotext', '-layout', '-enc', 'UTF-8', str(original), str(output)], timeout=90):
+            return {'status': 'unreadable'}
+        if output.stat().st_size > MAX_COMPARE_TEXT_BYTES:
+            return {'status': 'text_limit'}
+        pages = output.read_text(encoding='utf-8').split('\f')
+        if pages and not pages[-1]:
+            pages.pop()
+        if len(pages) > 2000:
+            return {'status': 'text_limit'}
+        return {'status':'text', 'pages':pages} if any(p.strip() for p in pages) else {'status':'no_text'}
 
     output = folder / 'page-one.txt'
     if not run_command(['pdftotext', '-f', '1', '-l', '1', '-layout', '-nopgbrk',
@@ -73,9 +88,11 @@ class PageRequest(socketserver.StreamRequestHandler):
             return
         result = {'status': 'unreadable'}
         try:
-            suffix, size = header.decode('ascii').split()
+            request = header.decode('ascii').split()
+            full_text = request[:1] == ['compare']
+            suffix, size = request[1:] if full_text else request
             size = int(size)
-            if suffix in SUPPORTED and 0 < size <= MAX_FILE_BYTES:
+            if suffix in SUPPORTED and 0 < size <= (MAX_COMPARE_FILE_BYTES if full_text else MAX_FILE_BYTES):
                 with tempfile.TemporaryDirectory(prefix='page-one-') as scratch:
                     folder = Path(scratch)
                     # XML is read as plain text, never opened as executable markup.
@@ -88,7 +105,7 @@ class PageRequest(socketserver.StreamRequestHandler):
                                 return
                             file.write(chunk)
                             remaining -= len(chunk)
-                    result = read_first_page(original, suffix, folder)
+                    result = read_first_page(original, suffix, folder, full_text=full_text)
         except subprocess.TimeoutExpired:
             result = {'status': 'reader_timeout'}
         except (OSError, ValueError):

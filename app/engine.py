@@ -27,6 +27,8 @@ from carousel_content import carousel_html
 from comparison_validity import usable_snapshot
 import site_access
 import scheduling
+import configuration
+import model_catalog
 import report_schedule
 import site_privacy
 import site_safety
@@ -42,9 +44,11 @@ from configured_sources import extract_configured_sources
 from document_metadata import extract_document_metadata, compact_document_metadata, unavailable_document_metadata, HTTP_HEADER_NAMES
 
 import project_icons
-from document_types import DOC_EXT, DOC_MEDIA, document_suffix as original_document_suffix, HTMLDocumentError
+from document_types import (DOC_EXT, DOC_MEDIA, MAX_ORIGINAL_BYTES, MAX_ORIGINAL_MIB,
+                            document_suffix as original_document_suffix, HTMLDocumentError)
 import email_reports
 import reader_summary
+import document_analysis
 import article_headlines
 import collection_index
 import vds_catalog
@@ -320,6 +324,7 @@ def summary_evidence(evidence):
         if document_change(c):c=document_change_view(c)
         item={key:value for key,value in c.items() if key not in ('project_id','previous_id','current_id')}
         detail=json.loads(c['evidence']) if isinstance(c.get('evidence'),str) else dict(c.get('evidence',{}))
+        detail.pop('document_content', None)  # Presented separately with verified page references.
         if 'document_metadata_comparison' in detail:
             detail['document_metadata_comparison']=compact_metadata_comparison(detail['document_metadata_comparison'])
         if len(detail.get('text_diff',''))>limit:
@@ -359,9 +364,15 @@ async def create_summary(evidence, model):
     verified = reader_summary.verified_summary(evidence)
     if verified is not None and not unknown_report_links(verified, evidence):
         return verified
+    counts = reader_summary.document_counts(evidence)
+    partial = reader_summary.partial_document_summary(evidence, counts)
+    if partial and not unknown_report_links(partial, evidence):
+        return partial
     coverage = reader_summary.coverage_note(evidence)
     pending = reader_summary.open_comparisons(evidence)
     prepared = summary_evidence(evidence)
+    if counts is not None:
+        prepared['document_comparison_counts'] = counts
     if (coverage or pending) and reader_summary.PREFIX in evidence.get('task', '') and not prepared['relevant_change_count'] and not prepared['first_captures']:
         notices = [coverage] if coverage else []
         if pending:
@@ -402,46 +413,49 @@ async def discover_models():
     async with httpx.AsyncClient(timeout=40) as client:
         r = await client.get('http://gateway:8000/v1/models')
         r.raise_for_status()
-        return r.json().get('data', [])
+        return r.json()['data']
+
+
+async def probe_model(role, model):
+    if not model:
+        return {'ok': False, 'error': 'Kein Modell zugewiesen'}
+    try:
+        if role == 'analysis_model':
+            r = await llm([{'role': 'user', 'content': 'Answer exactly MONITOR_TEXT_OK'}], model, max_tokens=128)
+            answer = content(r)
+            ok = 'MONITOR_TEXT_OK' in answer
+        elif role == 'agent_model':
+            tool = {'type': 'function', 'function': {'name': 'monitor_probe', 'description': 'Return the supplied number', 'parameters': {'type': 'object', 'properties': {'value': {'type': 'integer'}}, 'required': ['value'], 'additionalProperties': False}}}
+            messages = [{'role': 'user', 'content': 'Call monitor_probe with value 7, then repeat the code returned by the tool.'}]
+            r = await llm(messages, model, tools=[tool], tool_choice='required', max_tokens=512)
+            m = r['choices'][0]['message']
+            call = (m.get('tool_calls') or [{}])[0]
+            if not call.get('id') or call.get('type') != 'function':
+                return {'ok': False, 'error': 'Kein ausführbarer Werkzeugaufruf.'}
+            ok = call['function']['name'] == 'monitor_probe' and json.loads(call['function']['arguments']) == {'value': 7}
+            messages += [m, {'role': 'tool', 'tool_call_id': call['id'], 'content': 'Code: MONITOR_TOOL_OK'}]
+            follow = await llm(messages, model, tools=[tool], max_tokens=256)
+            answer = content(follow)
+            ok = ok and 'MONITOR_TOOL_OK' in answer
+        else:
+            from PIL import ImageDraw
+            img = Image.new('RGB', (400, 240), 'white')
+            d = ImageDraw.Draw(img)
+            d.ellipse((20, 60, 130, 170), fill='red')
+            d.rectangle((260, 50, 370, 180), fill='blue')
+            b = io.BytesIO(); img.save(b, 'PNG')
+            r = await llm([{'role': 'user', 'content': [{'type': 'text', 'text': 'Give the color and shape on the left first, then the color and shape on the right. Answer in English, using only the two color-shape pairs.'}, {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,' + base64.b64encode(b.getvalue()).decode()}}]}], model, max_tokens=256)
+            answer = content(r)
+            ok = bool(re.search(r'\bred\b.{0,30}\b(circl\w*|round|disc|disk|oval)\b.{0,80}\bblue\b.{0,30}\b(rectang\w*|square)\b', answer, re.I | re.S))
+        return {'ok': bool(ok), 'answer': redact_text(answer)[:1500]}
+    except Exception as e:
+        error = str(e) if isinstance(e, RuntimeError) and re.fullmatch(r'oMLX HTTP [0-9]{3}', str(e)) else type(e).__name__
+        return {'ok': False, 'error': error}
+
 
 async def capability_test():
     s = settings()
-    results = {}
-    for role in ('analysis_model', 'agent_model', 'vision_model'):
-        if not s.get(role):
-            results[role] = {'ok': False, 'error': 'Kein Modell zugewiesen'}
-    for role in ('analysis_model', 'agent_model', 'vision_model'):
-        if role in results:
-            continue
-        try:
-            if role == 'analysis_model':
-                r = await llm([{'role': 'user', 'content': 'Answer exactly MONITOR_TEXT_OK'}], s[role], max_tokens=128)
-                answer = content(r)
-                ok = 'MONITOR_TEXT_OK' in answer
-            elif role == 'agent_model':
-                tool = {'type': 'function', 'function': {'name': 'monitor_probe', 'description': 'Return the supplied number', 'parameters': {'type': 'object', 'properties': {'value': {'type': 'integer'}}, 'required': ['value'], 'additionalProperties': False}}}
-                messages = [{'role': 'user', 'content': 'Call monitor_probe with value 7.'}]
-                r = await llm(messages, s[role], tools=[tool], tool_choice={'type': 'function', 'function': {'name': 'monitor_probe'}}, max_tokens=512)
-                m = r['choices'][0]['message']
-                call = m.get('tool_calls', [])[0]
-                ok = call['function']['name'] == 'monitor_probe' and json.loads(call['function']['arguments']) == {'value': 7}
-                messages += [m, {'role': 'tool', 'tool_call_id': call['id'], 'content': 'MONITOR_TOOL_OK: 7'}]
-                follow = await llm(messages, s[role], tools=[tool], max_tokens=256)
-                answer = content(follow)
-                ok = ok and ('7' in answer or 'MONITOR_TOOL_OK' in answer)
-            else:
-                from PIL import ImageDraw
-                img = Image.new('RGB', (400, 240), 'white')
-                d = ImageDraw.Draw(img)
-                d.ellipse((20, 60, 130, 170), fill='red')
-                d.rectangle((260, 50, 370, 180), fill='blue')
-                b = io.BytesIO(); img.save(b, 'PNG')
-                r = await llm([{'role': 'user', 'content': [{'type': 'text', 'text': 'Which shape and color is on the LEFT? Which shape and color is on the RIGHT? Answer in English.'}, {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,' + base64.b64encode(b.getvalue()).decode()}}]}], s[role], max_tokens=256)
-                answer = content(r)
-                ok = all(word in answer.lower() for word in ('red', 'blue')) and any(w in answer.lower() for w in ('circle', 'circular')) and any(w in answer.lower() for w in ('rectangle', 'square'))
-            results[role] = {'ok': bool(ok), 'answer': redact_text(answer)[:1500]}
-        except Exception as e:
-            results[role] = {'ok': False, 'error': type(e).__name__ + ': ' + str(e)[:120] if isinstance(e, RuntimeError) else type(e).__name__}
+    results = {role: await probe_model(role, s.get(role)) for role in configuration.MODEL_FIELDS}
     save_json(Path('/config/capabilities.json'), {'tested': now(), 'results': results})
     return results
 
@@ -557,7 +571,7 @@ def previous_document(project_id,rid,url):
 
 def archive_document_hash(project,rid,url,raw,suffix=''):
     """Archive full bytes and compare SHA-256, independently of legacy text."""
-    if not isinstance(raw,bytes) or len(raw)>30*1024**2:raise ValueError('Dokument überschreitet das Dateilimit')
+    if not isinstance(raw,bytes) or len(raw)>MAX_ORIGINAL_BYTES:raise ValueError('Dokument überschreitet das Dateilimit')
     if not isinstance(rid,str) or not _ARCHIVE_ID.fullmatch(rid):raise ValueError('Ungültige Prüfungskennung')
     root=DATA.resolve();objects=DATA/'artifacts/objects'
     if DATA!=root or DATA.is_symlink():raise RuntimeError('Unsicheres Archivverzeichnis')
@@ -658,7 +672,7 @@ def archive(project, rid, url, kind, raw, text, links=None, screenshot=None, htm
     return sid
 
 
-async def download_document(ctx, project, rid, url, domains):
+async def _read_document_bytes(ctx, project, url, domains):
     current, raw, media = url, None, ''
     metadata_headers={}
     source=urlsplit(url)
@@ -697,13 +711,13 @@ async def download_document(ctx, project, rid, url, domains):
                     # Unknown/malformed metadata never substitutes for the
                     # authoritative streamed byte limit. Avoid huge int parses.
                     size_text=declared.lstrip('0') or '0'
-                    if len(size_text)>8 or int(size_text)>30*1024*1024:
-                        raise ValueError('Dokument überschreitet 30 MB')
+                    if len(size_text)>8 or int(size_text)>MAX_ORIGINAL_BYTES:
+                        raise ValueError(f'Dokument überschreitet {MAX_ORIGINAL_MIB} MiB')
                 chunks, size = [], 0
                 async for chunk in response.aiter_bytes():
                     size += len(chunk)
-                    if size > 30 * 1024 * 1024:
-                        raise ValueError('Dokument überschreitet 30 MB')
+                    if size > MAX_ORIGINAL_BYTES:
+                        raise ValueError(f'Dokument überschreitet {MAX_ORIGINAL_MIB} MiB')
                     chunks.append(chunk)
                 raw = b''.join(chunks)
                 if 'html' in media:
@@ -714,7 +728,28 @@ async def download_document(ctx, project, rid, url, domains):
         raise ValueError('Zu viele Dokumentweiterleitungen')
     if not raw:
         raise ValueError('Leere Dokumentantwort; keine vollständige Originaldatei')
-    suffix = document_suffix(current, media, raw)
+    return raw, document_suffix(current, media, raw), metadata_headers
+
+
+async def download_document(ctx, project, rid, url, domains):
+    for attempt in range(1, 4):
+        try:
+            raw, suffix, metadata_headers = await _read_document_bytes(ctx, project, url, domains)
+            break
+        except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError,
+                httpx.HTTPStatusError, ValueError) as exc:
+            if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code not in (429, 502, 503, 504):
+                raise
+            if isinstance(exc, ValueError) and str(exc) != 'Zu viele Dokumentweiterleitungen':
+                raise
+            if attempt == 3:
+                if isinstance(exc, httpx.RemoteProtocolError):
+                    event(rid, 'Dokumentabruf nach drei Versuchen beendet (RemoteProtocolError).')
+                    raise RuntimeError('Datei nach drei Abrufversuchen nicht vollständig übertragen') from exc
+                raise
+            delay = 3 * attempt
+            event(rid, f'Dokumentabruf {attempt} fehlgeschlagen ({type(exc).__name__}). Neuer Versuch in {delay} Sekunden.')
+            await asyncio.sleep(delay)
     previous=previous_document(project['id'],rid,url)
     sid=archive(project,rid,url,'document',raw,'',suffix=suffix)
     comparison_status=('baseline' if previous is None else 'unchanged' if previous['sha256']==digest(raw) else 'changed')
@@ -846,8 +881,9 @@ async def monitor(project, rid):
         return await obsidian_changelog.monitor(project, rid, llm, s.get('analysis_model'), redact_text)
     repo = github_releases.repository(project['url'])
     if repo:
-        if github_releases.API_HOST not in domains:
-            raise RuntimeError('Bitte api.github.com in die erlaubten Hostnamen aufnehmen.')
+        api_host = github_releases.provider_for(project['url']).api_host
+        if api_host not in domains:
+            raise RuntimeError(f'Bitte {api_host} in die erlaubten Hostnamen aufnehmen.')
         return await github_releases.monitor(project, rid, repo, llm, s.get('analysis_model'), redact_text)
     prior_successful_runs=one("SELECT count(*) AS n FROM runs WHERE project_id=? AND id<>? AND status='success'",(project['id'],rid))['n']
     if not all(s.get(k) for k in ('agent_model','analysis_model','vision_model')): raise RuntimeError('oMLX und Modelle zuerst unter Einstellungen konfigurieren')
@@ -1070,24 +1106,19 @@ async def monitor(project, rid):
                     raise RuntimeError(f'Dokumentgrenze von {DOCUMENT_LIMIT} pro Prüfung erreicht')
                 document_attempted.add(target)
                 await asyncio.sleep(0.25)
-                for attempt in range(3):
-                    try:
-                        downloaded[target]=await download_document(ctx,project,rid,target,domains)
-                        documents.add(target)
-                        return downloaded[target]
-                    except HTMLDocumentURL:
-                        document_html.add(target)
-                        raise
-                    except site_safety.ProtectionDetected:
-                        raise
-                    except Exception as exc:
-                        retry=isinstance(exc,(httpx.TimeoutException,httpx.NetworkError)) or isinstance(exc,httpx.HTTPStatusError) and exc.response.status_code in (429,502,503,504) or isinstance(exc,ValueError) and str(exc)=='Zu viele Dokumentweiterleitungen'
-                        if retry and attempt<2:
-                            await asyncio.sleep(3*(2**attempt))
-                            continue
-                        message='HTTP '+str(exc.response.status_code) if isinstance(exc,httpx.HTTPStatusError) else str(exc)[:160] if isinstance(exc,(RuntimeError,ValueError)) else type(exc).__name__
-                        document_errors[target]=message
-                        raise RuntimeError(message) from None
+                try:
+                    downloaded[target]=await download_document(ctx,project,rid,target,domains)
+                    documents.add(target)
+                    return downloaded[target]
+                except HTMLDocumentURL:
+                    document_html.add(target)
+                    raise
+                except site_safety.ProtectionDetected:
+                    raise
+                except Exception as exc:
+                    message='HTTP '+str(exc.response.status_code) if isinstance(exc,httpx.HTTPStatusError) else str(exc)[:160] if isinstance(exc,(RuntimeError,ValueError)) else type(exc).__name__
+                    document_errors[target]=message
+                    raise RuntimeError(message) from None
 
             async def read_url(url,selector=None):
                 nonlocal last_source_is_document
@@ -1360,6 +1391,13 @@ async def monitor(project, rid):
             relevance=await review_run_relevance(project,rid,llm,s['analysis_model'])
             errors.extend('Relevanzbewertung nicht abgeschlossen: '+str(error) for error in relevance['errors'])
             event(rid,f"Abschließende Relevanzbewertung: {relevance['reviewed']} geprüft, {relevance['uncertain']} ungeklärt.")
+            comparisons = await document_analysis.analyze_run(project,rid,llm,s['analysis_model'])
+            recovered = []
+            if project.get('document_analysis') == 1:
+                retry = one('SELECT source_run_id FROM run_retries WHERE retry_run_id=? AND project_id=?',(rid,project['id']))
+                if retry:
+                    recovered = await document_analysis.analyze_run(project,retry['source_run_id'],llm,s['analysis_model'],only_pending=True)
+            errors.extend('Textvergleich offen: '+r['title']+' ('+r['error']+')' for r in comparisons+recovered if r.get('error'))
             changes=rows('SELECT id,project_id,previous_id,current_id,url,kind,evidence FROM changes WHERE run_id=?',(rid,))
             observations=[]
             for r in rows('SELECT id,url,kind,text FROM snapshots WHERE run_id=?',(rid,)):
@@ -1387,6 +1425,10 @@ async def monitor(project, rid):
                 errors.append('KI-Bericht fehlgeschlagen: '+type(exc).__name__)
                 proved = reader_summary.mixed_document_lines(evidence)
                 summary = '\n\n'.join([*proved, 'Die Quellen wurden archiviert. Die KI-Auswertung konnte nicht abgeschlossen werden.'])
+            if recovered:
+                summary = 'Nachprüfung des Textvergleichs aus der vorigen Prüfung\n\n' + document_analysis.report(recovered) + '\n\n' + summary
+            if comparisons:
+                summary = document_analysis.report(comparisons) + '\n\n' + summary
             status='partial' if errors else 'success'
             retry_jobs.finish_run(rid,status,error='\n'.join(errors) or None,summary=summary,agent_result=redact_text(json.dumps(agent,ensure_ascii=False))[:20000])
             for key,value in collection_pending.items():execute('INSERT OR REPLACE INTO state VALUES(?,?)',(key,json.dumps(value,ensure_ascii=False)))
@@ -1472,8 +1514,8 @@ async def make_report(test=False,distribution_id=None,*,occurrence=None,request_
         if not report:
             # Overlapping issues each cover their full window. The archive
             # links below record the first inclusion, never a delivery cutoff.
-            changes=rows("""SELECT c.*,r.summary AS run_summary
-                FROM changes c JOIN runs r ON r.id=c.run_id
+            changes=rows(f"""SELECT c.*,r.summary AS run_summary
+                FROM {dke_standards.VISIBLE_CHANGES} c JOIN runs r ON r.id=c.run_id
                 WHERE c.detected>=? AND c.detected<=? AND r.status IN ('success','partial')
                 AND c.kind<>'Nichtredaktionelle Seitenänderung'
                 AND COALESCE(json_extract(c.evidence,'$.ai_assessment.relevance'),'uncertain')<>'irrelevant'
@@ -1540,6 +1582,8 @@ async def scheduler():
             report_mail.recover()
             await report_batches.dispatch(report_mail.due_ids(),httpx.AsyncClient)
             await storage_maintenance()
+            if not BUSY.locked() and not manual() and not one("SELECT id FROM runs WHERE status IN ('queued','running') LIMIT 1"):
+                model_catalog.start(discover_models, probe_model)
         except asyncio.CancelledError:
             raise
         except Exception as e:

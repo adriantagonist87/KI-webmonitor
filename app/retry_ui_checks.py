@@ -98,7 +98,8 @@ class RetryViews(unittest.TestCase):
         data = response.json()
         self.assertEqual(set(data), {'server_now', 'projects'})
         self.assertEqual(set(data['projects'][0]),
-                         {'id', 'enabled', 'last_success', 'last_checked', 'last_change', 'status', 'retry'})
+                         {'id', 'enabled', 'last_success', 'last_checked', 'last_change', 'status', 'retry',
+                          'attention_count', 'notice_count', 'review_through'})
         self.assertNotIn('PRIVATE_', response.text)
         self.assertIsNotNone(datetime.fromisoformat(data['server_now']).tzinfo)
 

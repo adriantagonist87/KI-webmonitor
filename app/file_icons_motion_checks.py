@@ -2,7 +2,7 @@
 import os,re,unittest
 from pathlib import Path
 from urllib.parse import urlsplit
-from playwright.async_api import async_playwright
+from playwright.async_api import async_playwright, expect
 import document_files_ui_checks as fixtures
 from document_types import MEDIA
 import store,web
@@ -31,7 +31,8 @@ class FileIconsMotionBrowser(unittest.IsolatedAsyncioTestCase):
         u=urlsplit(route.request.url)
         if u.hostname!='appearance.test':return await route.abort()
         response=self.fixture.client.get(u.path+('?' +u.query if u.query else ''))
-        await route.fulfill(status=response.status_code,body=response.content,headers={'content-type':response.headers.get('content-type','text/html')})
+        headers = {k:v for k,v in response.headers.items() if k in ('content-type', 'content-disposition')}
+        await route.fulfill(status=response.status_code,body=response.content,headers=headers)
     async def open(self,path='/'):
         await self.page.goto('https://appearance.test'+path,wait_until='networkidle')
     async def animations(self,on):
@@ -105,6 +106,116 @@ class FileIconsMotionBrowser(unittest.IsolatedAsyncioTestCase):
         await self.page.locator('[data-files-sort-key=document_name]').click()
         await self.page.wait_for_function("document.querySelector('th.files-document-name-column').getAttribute('aria-sort') === 'ascending'")
         self.assertEqual(await self.page.locator('[data-files-query]').input_value(),'prüfprotokoll')
+
+    async def test_column_filters_wait_for_apply_and_keep_export_in_sync(self):
+        await self.open('/files')
+        rows = self.page.locator('[data-file-row]')
+        total = await rows.count()
+        apply = self.page.get_by_role('button', name='Jetzt filtern')
+        reset = self.page.get_by_role('link', name='Filter zurücksetzen')
+        export = self.page.locator('[data-filtered-zip]')
+        name = self.page.get_by_label('Dateiname filtern', exact=True)
+        await expect(apply).to_be_hidden()
+        await expect(reset).to_be_hidden()
+        await expect(export).to_have_count(0)
+        requests = []
+        self.page.on('request', lambda request: requests.append(request.url) if urlsplit(request.url).path == '/files' else None)
+        await name.fill('richt*20?6')
+        await self.page.get_by_label('Dateifassung filtern').select_option('previous')
+        await self.page.wait_for_timeout(500)
+        await expect(apply).to_be_visible()
+        await expect(reset).to_be_visible()
+        await expect(export).to_have_count(0)
+        self.assertEqual(await rows.count(), total)
+        self.assertEqual(requests, [])
+        await apply.click()
+        await expect(rows).to_have_count(1)
+        await expect(rows.first).to_have_attribute('data-file-id', self.fixture.a)
+        href = await export.get_attribute('href')
+        self.assertIn('version=previous', href)
+        await expect(export).to_be_visible()
+        all_download = self.page.locator('[data-files-zip]')
+        self.assertLess((await export.bounding_box())['x'], (await all_download.bounding_box())['x'])
+        colors = await export.evaluate("""e => {
+            const swatch = document.createElement('i');
+            e.append(swatch); swatch.style.color = 'var(--green-tint)';
+            const matches = getComputedStyle(e).backgroundColor === getComputedStyle(swatch).color;
+            swatch.remove(); return matches;
+        }""")
+        self.assertTrue(colors)
+        await name.fill('nicht-vorhanden')
+        await self.page.locator('[data-files-sort-key=size]').click()
+        await expect(self.page.locator('th.files-size-column')).to_have_attribute('aria-sort', 'ascending')
+        await expect(name).to_have_value('nicht-vorhanden')
+        self.assertEqual(await export.get_attribute('href'), href)
+        await apply.click()
+        await expect(rows).to_have_count(0)
+        await expect(export).to_have_count(0)
+        await expect(self.page.locator('[data-size-total]')).to_have_text('Summe 0,00 MB')
+        await reset.click()
+        await expect(rows).to_have_count(total)
+        await expect(apply).to_be_hidden()
+        await expect(reset).to_be_hidden()
+        await expect(export).to_have_count(0)
+        await self.page.go_back(wait_until='commit')
+        await expect(rows).to_have_count(0)
+        await expect(name).to_have_value('nicht-vorhanden')
+
+    async def test_zip_dialog_cancel_default_and_explicit_history_after_filtering(self):
+        await self.open('/files')
+        await self.page.get_by_label('Dateiname filtern', exact=True).fill('Richtlinie')
+        await self.page.get_by_role('button', name='Jetzt filtern').click()
+        await expect(self.page.locator('[data-file-row]')).to_have_count(2)
+        trigger = self.page.get_by_role('button', name='Alle Dokumente herunterladen')
+        dialog = self.page.get_by_role('dialog', name='Auch alle Vorversionen herunterladen?')
+        requests = []
+        self.page.on('request', lambda req: requests.append(req.url) if '/files/download-all.zip' in req.url else None)
+        for cancel in ('Abbrechen', 'Escape'):
+            await trigger.click()
+            await expect(dialog.get_by_role('button', name='Nein')).to_be_focused()
+            if cancel == 'Escape':
+                await self.page.keyboard.press('Escape')
+            else:
+                await dialog.get_by_role('button', name=cancel).click()
+            await expect(dialog).to_be_hidden()
+        self.assertEqual(requests, [])
+        for choice in ('0','1'):
+            await trigger.click()
+            async with self.page.expect_download():
+                if choice == '0':
+                    await self.page.keyboard.press('Enter')
+                else:
+                    await dialog.get_by_role('button', name='Ja').click()
+            await expect(dialog).to_be_hidden()
+            self.assertEqual(urlsplit(requests[-1]).query, 'include_previous=' + choice)
+        self.assertEqual(len(requests), 2)
+
+    async def test_filter_widths_fit_numbers_dates_and_text_at_each_density(self):
+        await self.open('/files')
+        self.assertTrue(await self.page.locator('.files-table-scroll').evaluate('e => e.scrollWidth <= e.clientWidth'))
+        for width, size in [(2300, '100'), (1280, '100'), (1280, '150'), (390, '100'), (390, '50')]:
+            with self.subTest(width=width, size=size):
+                await self.page.set_viewport_size({'width':width, 'height':900})
+                await self.page.locator('[data-ui-size]').first.select_option(size)
+                fields = await self.page.locator('thead [data-file-filter]').evaluate_all("""fields => {
+                    const ctx = document.createElement('canvas').getContext('2d');
+                    return fields.map(e => {
+                        const s = getComputedStyle(e);
+                        ctx.font = s.fontWeight + ' ' + s.fontSize + ' ' + s.fontFamily;
+                        const samples = e.options ? Array.from(e.options, o => o.text) :
+                            [e.type === 'number' ? '49,123456' : e.type === 'date' ? '31.12.2026' : e.placeholder];
+                        const affordance = e.type === 'text' && !e.list ? 0 : 24;
+                        return {name:e.name, usable:e.clientWidth - parseFloat(s.paddingLeft) - parseFloat(s.paddingRight),
+                                needed:Math.max(...samples.map(text => ctx.measureText(text).width)) + affordance};
+                    });
+                }""")
+                for field in fields:
+                    self.assertGreaterEqual(field['usable'], field['needed'], field['name'])
+                await self.page.get_by_label('Größe von (MB)', exact=True).fill('0.123456')
+                await self.page.get_by_label('Größe bis (MB)', exact=True).fill('49.123456')
+                await self.page.get_by_label('Geändert bis', exact=True).fill('2026-12-31')
+                await expect(self.page.get_by_label('Größe bis (MB)', exact=True)).to_have_value('49.123456')
+                await expect(self.page.get_by_label('Geändert bis', exact=True)).to_have_value('2026-12-31')
 
     async def test_08_table_fills_the_workspace_and_centers_downloads(self):
         await self.page.set_viewport_size({'width': 2300, 'height': 900})

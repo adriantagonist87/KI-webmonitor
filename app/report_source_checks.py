@@ -142,7 +142,10 @@ class ReportSourceTests(unittest.TestCase):
         self.assertIn('Relevante Änderungen (1)',text)
         self.assertIn('Originalquelle · '+SOURCE,text)
         self.assertNotIn(DOCUMENT,text+html)
-        self.assertIn('Neue Dateifassung · document.pdf',html)
+        from bs4 import BeautifulSoup
+        heading = BeautifulSoup(html, 'html.parser').select_one('[data-item-title]')
+        self.assertEqual(heading.get_text(strip=True), 'document.pdf')
+        self.assertEqual(heading.find_next_sibling('p').get_text(strip=True), 'Neue Dateifassung')
         self.assertNotIn('Hinweis · Datei geändert',html)
         self.assertNotIn('SHA-256',html)
 

@@ -9,10 +9,14 @@
 
 {% macro tag_chip(tag, extra='') -%}<span class="tag color-tag {{extra}}" style="--tag-color:{{tag.color|default('#64748b')}}">{{tag.name|default(tag.label)}}</span>{%- endmacro %}
 
-{% macro change_findings(findings, title, section_id) %}
-{% if findings %}<section class="card" id="{{section_id}}" data-relevant-findings><h2>{{title}} <span class="count">{{findings|length}}</span></h2><ul class="report">
-{% for finding in findings %}<li data-finding-id="{{finding.id}}">{% for detail in finding.details %}<p>{{detail}}</p>{% endfor %}<p class="source">{% if finding.href %}<a href="{{finding.href}}" target="_blank" rel="noreferrer noopener">Quelle</a>{% else %}{{finding.url}}{% endif %} · <time datetime="{{finding.time}}">{{finding.time|localtime}}</time> · <a href="/runs/{{finding.run_id}}">Prüfung öffnen</a></p></li>{% endfor %}
-</ul>{{caller() if caller is defined else ''}}</section>{% endif %}
+{% macro finding_list(findings, show_counts=false, sections=none) %}
+{% if sections %}
+{% for title, entries in sections.items() if entries %}<h4>{{title}}</h4>{{finding_list(entries, show_counts)}}{% endfor %}
+{% else %}
+<ul class="report">
+{% for finding in findings %}<li data-finding-id="{{finding.id}}">{% if show_counts and finding.catalog_count %}<strong>{{finding.catalog_count}} {{'betroffener Katalogeintrag' if finding.catalog_count==1 else 'betroffene Katalogeinträge'}}</strong>{% endif %}{% for detail in finding.details %}<p>{{detail}}</p>{% endfor %}<p class="source">{% if finding.href %}<a href="{{finding.href}}" target="_blank" rel="noreferrer noopener">Quelle</a>{% else %}{{finding.url}}{% endif %} · <time datetime="{{finding.time}}">{{finding.time|localtime}}</time> · <a href="/runs/{{finding.run_id}}">Prüfung öffnen</a></p></li>{% endfor %}
+</ul>
+{% endif %}
 {% endmacro %}
 
 {% macro schedule_fields(value, prefix='schedule', interval_time=false) %}

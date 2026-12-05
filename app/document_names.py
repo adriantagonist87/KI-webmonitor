@@ -76,8 +76,13 @@ def _read_sidecar(path):
         return {}
 
 
+def snapshot_record(row):
+    data = _read_sidecar(_sidecar(row))
+    return data if data.get('source_sha256') == row['sha256'] else {}
+
+
 def saved(row, sidecar=None):
-    data = _read_sidecar(_sidecar(row)) if sidecar is None else sidecar
+    data = snapshot_record(row) if sidecar is None else sidecar
     record = data.get('document_name')
     if data.get('source_sha256') != row['sha256'] or not isinstance(record, dict):
         return None

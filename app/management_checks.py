@@ -254,6 +254,26 @@ class ManagementTests(unittest.TestCase):
         self.assertEqual(project['use_global_schedule'], 1)
         self.assertEqual(scheduling.project_schedule(project), scheduling.global_schedule())
 
+    def test_document_analysis_is_selected_per_project_and_survives_older_forms(self):
+        for pid in ('bim','other'):
+            self.project(pid)
+        for fields,expected in [({'document_analysis':'1'},1), ({},1), ({'document_analysis':'0'},0)]:
+            response = self.post('/projects/save', **self.form('bim', **fields))
+            self.assertEqual(response.status_code,303)
+            self.assertEqual(store.one("SELECT document_analysis FROM projects WHERE id='bim'")['document_analysis'],expected)
+            self.assertEqual(store.one("SELECT document_analysis FROM projects WHERE id='other'")['document_analysis'],0)
+
+    def test_dke_name_filter_is_project_specific_and_survives_rename(self):
+        source = {'url': engine.dke_standards.SOURCE, 'domains': 'www.dke.de'}
+        for pid, name, expected in [('dke', 'DKE - VDE Arbeitsergebnisse', 1), ('all', 'Alle DKE-Normen', 0)]:
+            response = self.post('/projects/save', **self.form(pid, name=name, **source))
+            self.assertEqual(response.status_code, 303)
+            self.assertEqual(store.one('SELECT dke_vde_only FROM projects WHERE id=?', (pid,))['dke_vde_only'], expected)
+        for fields, expected in [({}, 1), ({'dke_vde_only': '0'}, 0), ({'dke_vde_only': '1'}, 1)]:
+            response = self.post('/projects/save', **self.form('dke', name='Mein Projekt', **source, **fields))
+            self.assertEqual(response.status_code, 303)
+            self.assertEqual(store.one("SELECT dke_vde_only FROM projects WHERE id='dke'")['dke_vde_only'], expected)
+
     def test_18_project_delete_requires_confirmation_and_blocks_active_target(self):
         self.project('alpha')
         self.assertEqual(self.post('/projects/alpha/delete').status_code, 400)

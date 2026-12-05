@@ -12,7 +12,7 @@ import shutil
 import tempfile
 from contextlib import asynccontextmanager
 from pathlib import Path
-from datetime import timedelta
+from datetime import date, time as daytime, timedelta
 from urllib.parse import urlsplit, urlencode, quote
 import httpx
 from fastapi import FastAPI, Request, HTTPException
@@ -24,7 +24,11 @@ from markupsafe import Markup, escape
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from store import *
 import engine
-from github_releases import API_HOST as GITHUB_API_HOST, repository as github_repository
+import model_catalog
+import project_results
+import dke_standards
+from dke_numbers import sections as dke_sections
+from github_releases import provider_for as release_provider, repository as release_repository
 import attention
 from prompt_examples import EXAMPLES
 from project_meta import DEFAULT_COLOR, normalize_color, normalize_tags, appearance
@@ -44,7 +48,7 @@ import report_mail
 import report_schedule
 import mail_message
 import report_images
-from project_urls import PROJECT_DETAIL_ROUTE, detail_path
+from project_urls import PROJECT_DETAIL_ROUTE, NOTIFICATION_RUN_ROUTE, detail_path
 import retention
 import document_files
 import document_names
@@ -73,6 +77,7 @@ async def lifespan(app):
         for worker in (task, delivery, names):
             worker.cancel()
         await asyncio.gather(task, delivery, names, return_exceptions=True)
+        await model_catalog.stop()
         await macro_recorder.shutdown(engine.BUSY)
 
 app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
@@ -167,6 +172,8 @@ def file_size_mb(size):
 env.filters['file_size_mb'] = file_size_mb
 env.filters['schedule_label'] = scheduling.label
 NOTICES = {
+    'messages_seen': 'Meldungen als gesehen bestätigt.',
+    'notices_seen': 'Hinweise bestätigt.',
     'distribution_saved':'Verteiler gespeichert',
     'distribution_deleted':'Verteiler gelöscht; Berichte bleiben archiviert',
     'report_retry':'Versand erneut vorgemerkt','project_saved':'Projekt gespeichert.','ki_saved':'KI-Konfiguration gespeichert.','smtp_saved':'E-Mail-Einstellungen gespeichert.','reviewed':'Angezeigte Änderungen als geprüft markiert.','manual_on':'Manueller Browsermodus aktiviert.','manual_off':'Manueller Browsermodus beendet.','models_loaded':'Modellliste aktualisiert.','test_done':'Verbindungstest abgeschlossen.','report_created':'Testbericht erstellt. Versandstatus im Bericht prüfen.'}
@@ -177,7 +184,8 @@ NOTICES.update(history_cleaned='Prüfverlauf bereinigt.',
 NOTICES.update(telegram_saved='Telegram-Einstellungen gespeichert.')
 NOTICES.update(report_schedule_saved='Zeitplan und Zeitraum der E-Mail-Berichte gespeichert.')
 NOTICES.update(report_send_queued='Verteilerbericht erstellt. Den Status pro Empfänger siehst du in der Versandübersicht.')
-NOTICES.update(all_runs_queued='Projektprüfungen wurden in die Warteschlange gestellt.',
+NOTICES.update(all_reviewed='Änderungen und Hinweise wurden als gelesen markiert.',
+               all_runs_queued='Projektprüfungen wurden in die Warteschlange gestellt.',
                no_runs_to_queue='Aktuell sind keine weiteren Projekte zur Prüfung einzuplanen.')
 
 def diff_markup(text):
@@ -350,7 +358,7 @@ def breadcrumb_path(page, ctx):
     }
     if page in sections:
         return path + [sections[page]]
-    if page in ('project', 'edit', 'site_access', 'macros'):
+    if page in ('project', 'edit', 'site_access', 'macros', 'notification_history'):
         project_context = ctx.get('project') or {}
         if not project_context.get('id'):
             return path + [('/projects/new', 'Neues Projekt')]
@@ -411,6 +419,7 @@ def render(request, page, **ctx):
     ctx.setdefault('global_schedule_label', scheduling.label(ctx['global_schedule']))
     ctx.setdefault('server_now', now())
     ctx.setdefault('vde_norms_supported', vde_norms.matches(project_context.get('url')))
+    ctx.setdefault('dke_supported', engine.dke_standards.matches(project_context.get('url')))
     ctx.setdefault('browser_ui_url', lan_access.browser_url(request, LAN_URL,
                    companion_url('BROWSER_UI_URL', 'http://localhost:8766'), PUBLIC_URL))
     ctx.setdefault('mailpit_ui_url', companion_url('MAILPIT_UI_URL', 'http://localhost:8767'))
@@ -440,6 +449,12 @@ def project_form_values(form):
     value = dict(current)
     for field in ('name', 'url', 'prompt', 'domains', 'color'):
         value[field] = str(form.get(field, current.get(field, '')))
+    if 'document_analysis' in form:
+        value['document_analysis'] = int(form['document_analysis'] == '1')
+    if 'dke_vde_only' in form:
+        value['dke_vde_only'] = int(form['dke_vde_only'] == '1')
+    elif 'dke_vde_only' not in current:
+        value['dke_vde_only'] = int(engine.dke_standards.default_vde_filter(value['name'], value['url']))
     value['crawl_profile'] = str(form.get('crawl_profile',current.get('crawl_profile','gentle')))
     previous_input = current.get('browser_input', {})
     value['browser_input'] = {'mode':str(form.get('browser_mode',previous_input.get('mode','standard'))),
@@ -538,40 +553,13 @@ def finding_entries(changes, finished=None):
                     and not any(ord(character)<32 for character in url)):
                 href=url
         except (TypeError,ValueError):pass
-        entries.append({'id':change['id'],'reason':reason,'details':details or [reason],'url':url,'href':href,
+        collection = evidence.get('collection')
+        catalog_count = sum(1 for _ in email_reports.catalog_details(collection,limit=None)) if isinstance(collection,dict) else 0
+        entries.append({'id':change['id'],'publication':evidence.get('publication'),'catalog_count':catalog_count,'reason':reason,'details':details or [reason],'url':url,'href':href,
                         'time':change.get('finished') or finished or change.get('detected'),
                         'run_id':change['run_id']})
     return entries
 
-
-def project_history(pid):
-    history = rows('SELECT * FROM runs WHERE project_id=? ORDER BY started DESC,rowid DESC LIMIT 100', (pid,))
-    if not history:
-        return history
-    placeholders = ','.join('?' for _ in history)
-    candidates = rows('''SELECT run_id,kind,evidence FROM changes
-        WHERE project_id=? AND run_id IN (''' + placeholders + ''')
-        AND COALESCE(json_extract(evidence,'$.ai_assessment.relevance'),'uncertain')<>'irrelevant'
-        AND NOT (previous_id IS NULL AND kind IN ('Neue Seite','Neues Dokument'))''',
-        (pid, *(run['id'] for run in history)))
-    changed = {change['run_id'] for change in candidates
-               if attention.priority(change['kind'], json.loads(change['evidence'])) == 'attention'}
-    uncertain = {change['run_id'] for change in candidates
-                 if (json.loads(change['evidence']).get('ai_assessment') or {}).get('relevance') == 'uncertain'}
-    unfinished = {'queued': 'Prüfung ausstehend', 'running': 'Prüfung läuft',
-                  'failed': 'Prüfung fehlgeschlagen', 'partial': 'Prüfung unvollständig',
-                  'cancelled': 'Nicht ausgeführt'}
-    for run in history:
-        completed = bool(run['finished']) and run['status'] in ('success', 'partial')
-        if completed and run['id'] in changed:
-            run['history_result'] = 'Änderungen erkannt'
-        elif completed and run['id'] in uncertain:
-            run['history_result'] = 'Änderung noch unklar'
-        elif completed and run['status'] == 'success':
-            run['history_result'] = 'Keine Änderung erkannt'
-        else:
-            run['history_result'] = unfinished.get(run['status'], 'Prüfung nicht abgeschlossen')
-    return history
 
 @app.get('/health')
 async def health():
@@ -598,9 +586,10 @@ def dashboard_check_time(project):
 @app.get('/')
 async def home(request: Request):
     projects = rows(f'SELECT p.*, {DASHBOARD_RUN_COLUMNS} FROM projects p ORDER BY name,id')
+    reviews = attention.dashboard_reviews()
     for p in projects:
         p.update(appearance(p))
-        p.update(attention.summary(p['id']))
+        p.update(reviews.get(p['id'], attention.EMPTY_REVIEW))
         decorate_project(p)
         p['last_change'] = attention.latest_relevant_change(p['id'])
     projects.sort(key=lambda p: (p['status'] == 'running', p['status'] in DASHBOARD_ERRORS,
@@ -611,7 +600,9 @@ async def home(request: Request):
 async def project_retry_status():
     # Only presentation data; no run creation or model call on this GET.
     projects = rows(f'SELECT p.id,p.enabled,p.last_success, {DASHBOARD_RUN_COLUMNS} FROM projects p ORDER BY name,id')
+    reviews = attention.dashboard_reviews()
     for p in projects:
+        p.update(reviews.get(p['id'], attention.EMPTY_REVIEW))
         p['retry'] = retry_jobs.project_retry(p['id'])
         p['last_change'] = attention.latest_relevant_change(p['id'])
         if p['status'] not in ('running','queued') and site_safety.latest_protection(p['id']):
@@ -666,13 +657,14 @@ async def save_project(request: Request):
         raise HTTPException(400, 'Name, HTTP(S)-URL und Prompt sind erforderlich; keine Zugangsdaten in der URL')
     entered_domains = str(f.get('domains', '')).strip().lower()
     domains = entered_domains or u.hostname
-    if not entered_domains and github_repository(url):
-        domains += ', ' + GITHUB_API_HOST
+    provider = release_provider(url) if release_repository(url) else None
+    if not entered_domains and provider and provider.api_host != u.hostname:
+        domains += ', ' + provider.api_host
     domain_list = [x.strip() for x in domains.split(',')]
     if any(not x or '/' in x or ':' in x or '*' in x for x in domain_list) or u.hostname not in domain_list:
         raise HTTPException(400, 'Erlaubte Domains als genaue Hostnamen angeben, einschließlich Start-URL-Hostname')
-    if github_repository(url) and GITHUB_API_HOST not in domain_list:
-        raise HTTPException(400, 'Für GitHub-Releases bitte auch api.github.com als Hostname erlauben.')
+    if provider and provider.api_host not in domain_list:
+        raise HTTPException(400, f'Für {provider.name}-Releases bitte auch {provider.api_host} als Hostname erlauben.')
     pid = str(f.get('id', '')) or uid()
     enabled = int(f.get('enabled') == 'on')
     existing=one('SELECT * FROM projects WHERE id=?',(pid,))
@@ -717,6 +709,15 @@ async def save_project(request: Request):
             c.execute('UPDATE projects SET name=?,url=?,prompt=?,domains=?,cron=?,enabled=?,next_due=?,color=?,tags=?,use_global_schedule=?,schedule_config=? WHERE id=?', (name, url, prompt, domains, cron, enabled, due, color, stored_tags, use_global, saved_schedule, pid))
         else:
             c.execute('INSERT INTO projects(id,name,url,prompt,domains,cron,enabled,next_due,created,color,tags,use_global_schedule,schedule_config) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)', (pid, name, url, prompt, domains, cron, enabled, due, now(), color, stored_tags, use_global, saved_schedule))
+        if 'document_analysis' in f:
+            c.execute('UPDATE projects SET document_analysis=? WHERE id=?',(int(f['document_analysis']=='1'),pid))
+        if engine.dke_standards.matches(url):
+            default = (existing['dke_vde_only'] if existing and engine.dke_standards.matches(existing['url'])
+                       else int(engine.dke_standards.default_vde_filter(name, url)))
+            selected = str(f.get('dke_vde_only', default))
+            if selected not in ('0', '1'):
+                raise HTTPException(400, 'Bitte einen gültigen DKE-Nummernfilter wählen.')
+            c.execute('UPDATE projects SET dke_vde_only=? WHERE id=?', (int(selected), pid))
         if 'telegram_present' in f or not existing:
             c.execute('UPDATE projects SET telegram_enabled=? WHERE id=?',(int(f.get('telegram_enabled')=='on'),pid))
         if not enabled or (existing and existing['url'] != url):
@@ -808,33 +809,63 @@ async def save_global_schedule(request: Request):
 @app.get(PROJECT_DETAIL_ROUTE)
 async def detail(pid: str, request: Request):
     p = project(pid)
-    p.update(attention.summary(pid))
-    p['attention_findings']=finding_entries(p['pending_changes'])
-    p['notice_changes']=[change for change in p['pending_changes'] if change['priority']!='attention']
-    runs=project_history(pid)
-    latest=next((r for r in runs if r.get('finished') and r['status']!='cancelled'),None)
-    evidence=run_evidence(latest['id']) if latest else {}
+    with db() as connection:
+        connection.execute('BEGIN')
+        p.update(attention.summary(pid,connection))
+        runs,latest = project_results.project_history(connection,pid)
+        if latest and latest['status']=='success' and p['dke_vde_only'] and dke_standards.matches(p['url']):
+            snapshot = connection.execute("""SELECT text FROM snapshots WHERE project_id=? AND run_id=?
+                AND kind='page' AND substr(text,1,?)=? LIMIT 1""",(pid,latest['id'],len(dke_standards.INDEX),dke_standards.INDEX)).fetchone()
+            latest['summary'],_ = dke_standards.filtered_report(connection,latest,snapshot)
+    findings = finding_entries(p['pending_changes'])
+    p['finding_groups'],p['finding_label'] = project_results.group_findings(findings,latest,localtime)
+    if p['dke_vde_only'] and dke_standards.matches(p['url']):
+        for group in p['finding_groups'].values():
+            group['sections'] = dke_sections((f['publication'], f) for f in group['entries'])
+    p['notice_changes'] = [change for change in p['pending_changes'] if change['priority']!='attention']
+    p['last_finding'],p['follow_up'] = project_results.follow_up(runs)
     p['coverage_gaps']=email_reports.days_without_success(runs,datetime.now(TZ).date()-timedelta(days=6))
-    return render(request,'project',project=p,runs=runs,latest=latest,coverage=evidence.get('coverage',{}))
+    return render(request,'project',project=p,runs=runs,latest=latest,
+                  latest_unchanged=bool(latest and latest['result']=='quiet'))
+
+def review_cutoff(through):
+    try:
+        dt = datetime.fromisoformat(through)
+        if dt.tzinfo is None or dt > datetime.now(timezone.utc):
+            raise ValueError()
+        return dt.astimezone(timezone.utc).isoformat()
+    except (ValueError, TypeError, OverflowError):
+        raise HTTPException(400, 'Ungültiger Prüfstand; Übersicht neu laden')
+
+
+@app.post('/projects/review-all')
+async def review_all(request: Request):
+    form = await request.form()
+    cutoffs = [(key.removeprefix('through.'), review_cutoff(value))
+               for key, value in form.multi_items() if key.startswith('through.') and key != 'through.']
+    if not cutoffs:
+        raise HTTPException(400, 'Kein Prüfstand übermittelt. Bitte die Projektübersicht neu laden.')
+    attention.acknowledge_many(cutoffs, now())
+    if 'application/json' in request.headers.get('accept', ''):
+        states = attention.dashboard_reviews()
+        return {'projects': [{'id': pid, **states.get(pid, attention.EMPTY_REVIEW)} for pid, _ in cutoffs]}
+    return redirect('/', 'all_reviewed')
+
 
 @app.post('/projects/{pid}/review')
 async def review(pid: str, request: Request):
     project(pid)
     f = await request.form()
-    through = str(f.get('through', ''))
-    try:
-        dt = datetime.fromisoformat(through)
-        if dt.tzinfo is None or dt > datetime.now(timezone.utc):
-            raise ValueError()
-    except ValueError:
-        raise HTTPException(400, 'Ungültiger Prüfstand; Übersicht neu laden')
-    attention.acknowledge(pid, dt.astimezone(timezone.utc).isoformat(), now())
+    scope = f.get('scope')
+    if scope not in (None, 'attention', 'notice'):
+        raise HTTPException(400, 'Ungültige Meldungsauswahl')
+    attention.acknowledge(pid, review_cutoff(f.get('through', '')), now(), scope)
     if f.get('dashboard') == '1':
         if 'application/json' in request.headers.get('accept', ''):
             state = attention.summary(pid)
             return {'id': pid, **{key: state[key] for key in ('attention_count', 'notice_count', 'review_through')}}
         return redirect('/', 'reviewed')
-    return redirect('/projects/' + pid, 'reviewed')
+    return redirect('/projects/' + pid, {'attention':'messages_seen','notice':'notices_seen'}.get(scope,'reviewed'))
 
 @app.post('/projects/{pid}/run')
 async def run(pid: str):
@@ -847,13 +878,47 @@ async def run(pid: str):
         rid = r['id']
     return redirect('/runs/' + rid)
 
+@app.get(NOTIFICATION_RUN_ROUTE)
+async def notification_run(pid: str, day: date, rid: str, request: Request):
+    if one('SELECT 1 FROM runs WHERE id=? AND project_id=?', (rid, pid)):
+        return redirect('/runs/' + quote(rid, safe=''))
+    p = one('SELECT id,name FROM projects WHERE id=?', (pid,))
+    if not p or day == date.max:
+        raise HTTPException(404)
+    start = datetime.combine(day, daytime.min, tzinfo=TZ)
+    # Local midnight can be 23 or 25 hours apart on clock-change days.
+    matches = rows('''SELECT id,started,status FROM runs WHERE project_id=?
+                      AND julianday(started)>=julianday(?) AND julianday(started)<julianday(?)
+                      ORDER BY started DESC''',
+                   (pid, start.isoformat(), (start + timedelta(days=1)).isoformat()))
+    return render(request, 'notification_history', project=p, runs=matches,
+                  day_label=day.strftime('%d.%m.%Y'), page_title=p['name']+' – Prüfverlauf')
+
+
 @app.get('/runs/{rid}')
 async def run_detail(rid: str, request: Request):
-    r = one('SELECT r.*,p.name FROM runs r JOIN projects p ON p.id=r.project_id WHERE r.id=?', (rid,))
+    r = one('SELECT r.*,p.name,p.url AS project_url,p.dke_vde_only FROM runs r JOIN projects p ON p.id=r.project_id WHERE r.id=?', (rid,))
+    linked_copy = False
+    if not r:
+        r = one('''SELECT r.*,p.name,p.url AS project_url,p.dke_vde_only FROM notification_run_aliases a JOIN runs r ON r.id=a.run_id
+                   JOIN projects p ON p.id=r.project_id WHERE a.linked_id=?''', (rid,))
+        if r:
+            rid = r['id']
+            linked_copy = True
     if not r:
         raise HTTPException(404)
     snapshots = rows('SELECT * FROM snapshots WHERE run_id=? ORDER BY captured', (rid,))
-    changes = rows('SELECT * FROM changes WHERE run_id=? ORDER BY detected', (rid,))
+    changes = rows(f'SELECT * FROM {dke_standards.VISIBLE_CHANGES} WHERE run_id=? ORDER BY detected', (rid,))
+    events = rows('SELECT * FROM events WHERE run_id=? ORDER BY id', (rid,))
+    if r['dke_vde_only'] and dke_standards.matches(r['project_url']) and r['status']=='success':
+        snapshot = next((s for s in snapshots if s['text'].startswith(dke_standards.INDEX)), None)
+        with db() as connection:
+            r['summary'], publications = dke_standards.filtered_report(connection,r,snapshot)
+        if snapshot:
+            snapshot['vde_designations'] = [item['number'] + ':' + item['edition'] for item in publications]
+            for event in events:
+                if event['message'].startswith('DKE-Monat:'):
+                    event['message'] = 'DKE-Prüfung abgeschlossen. Die VDE-Ergebnisse stehen in der Auswertung.'
     for c in changes:
         c['evidence'] = json.loads(c['evidence'])
         c['priority'] = attention.priority(c['kind'], c['evidence'])
@@ -864,7 +929,9 @@ async def run_detail(rid: str, request: Request):
     for change in changes:
         change['run_summary']=r['summary']
     findings=finding_entries(changes,r['finished']) if r.get('finished') and r['status'] in ('success','partial') else []
-    return render(request, 'run', run=r, snapshots=snapshots, changes=changes, findings=findings, events=rows('SELECT * FROM events WHERE run_id=? ORDER BY id', (rid,)), evidence_available=bool(evidence),coverage=evidence.get('coverage',{}),article_catalog=evidence.get('article_catalog',[]))
+    sections = (dke_sections((f['publication'], f) for f in findings)
+                if r['dke_vde_only'] and dke_standards.matches(r['project_url']) else None)
+    return render(request, 'run', run=r, linked_copy=linked_copy, finding_sections=sections, snapshots=snapshots, changes=changes, findings=findings, events=events, evidence_available=bool(evidence),coverage=evidence.get('coverage',{}),article_catalog=evidence.get('article_catalog',[]))
 
 @app.get('/artifacts/{path:path}')
 async def artifact(path: str, download: bool = False):
@@ -914,7 +981,7 @@ def document_metadata_display(metadata):
 
 @app.get('/documents/{sid}')
 async def document_view(sid: str, request: Request):
-    snap = one("SELECT s.*,p.name AS project_name FROM snapshots s JOIN projects p ON p.id=s.project_id WHERE s.id=? AND s.kind='document'", (sid,))
+    snap = one("SELECT s.*,p.name AS project_name,p.document_analysis FROM snapshots s JOIN projects p ON p.id=s.project_id WHERE s.id=? AND s.kind='document'", (sid,))
     if not snap:
         raise HTTPException(404)
     try:
@@ -965,37 +1032,58 @@ class DocumentDownloadResponse(StreamingResponse):
 
 @app.get('/files')
 async def global_files(request: Request, q: str = '', sort: str = 'changed_at', direction: str = 'desc'):
-    if len(q) > 512:
-        raise HTTPException(400, 'Die Suche darf höchstens 512 Zeichen enthalten.')
     try:
-        catalog = await asyncio.to_thread(document_files.list_files, q, sort, direction)
+        catalog = await asyncio.to_thread(document_files.list_files, q, sort, direction, request.query_params)
     except FileNotFoundError:
         raise HTTPException(503, 'Die Dokumentablage ist vorübergehend nicht verfügbar.') from None
-    except (ValueError, TypeError):
-        raise HTTPException(400, 'Ungültige Suche oder Sortierung.') from None
+    except document_files.InvalidQuery as error:
+        raise HTTPException(400, str(error)) from None
+    selection = dict(catalog['columns'])
+    if catalog['query']:
+        selection['q'] = catalog['query']
     links = {}
     for key in ('tags', 'project', 'type', 'document_name', 'name', 'size', 'changed_at'):
         target_direction = ('asc' if catalog['direction'] == 'desc' else 'desc') if key == catalog['sort'] else ('desc' if key == 'changed_at' else 'asc')
-        links[key] = '/files?' + urlencode({'q': q, 'sort': key, 'direction': target_direction})
+        links[key] = '/files?' + urlencode({**selection, 'sort': key, 'direction': target_direction})
     links['icon'] = links['type']
     project_ids = {row['project_id'] for row in catalog['files']}
     file_project_icons = {pid: project_icons.image_url(pid, project_icons.get(pid)) for pid in project_ids}
     return render(request, 'files', file_rows=catalog['files'], files_total=catalog['total'],
                   file_project_icons=file_project_icons,
                   files_matched=catalog['matched'], files_query=catalog['query'],
+                  file_filters=catalog['columns'], file_types=catalog['types'],
+                  file_tag_names=catalog['tags'], file_project_names=catalog['projects'],
+                  files_matched_bytes=catalog['matched_bytes'],
+                  filtered_zip_url='/files/download-filtered.zip?' + urlencode(selection) if selection and catalog['matched'] else '',
+                  files_reset_url='/files?' + urlencode({'q': catalog['query'], 'sort': sort, 'direction': direction}),
                   files_sort=catalog['sort'], files_direction=catalog['direction'],
                   file_sort_links=links, files_zip_count=catalog['archive_count'],
                   files_unavailable=catalog.get('unavailable', 0))
 
 
 @app.get('/files/download-all.zip')
-async def download_all_files():
+async def download_all_files(include_previous: bool = False):
+    return await _download_files_zip(include_previous=include_previous)
+
+
+@app.get('/files/download-filtered.zip')
+async def download_filtered_files(request: Request, q: str = ''):
     try:
-        download = await asyncio.to_thread(document_files.prepare_zip)
+        filters = document_files.FileFilters(q, request.query_params)
+    except document_files.InvalidQuery as error:
+        raise HTTPException(400, str(error)) from None
+    if not filters.query and not filters.columns:
+        raise HTTPException(400, 'Bitte zuerst einen Filter anwenden.') from None
+    return await _download_files_zip(filters)
+
+
+async def _download_files_zip(filters=None, *, include_previous=False):
+    try:
+        download = await asyncio.to_thread(document_files.prepare_zip, filters, include_previous=include_previous)
     except document_files.ArchiveTooLarge as error:
         raise HTTPException(413, str(error)) from None
-    except FileNotFoundError:
-        raise HTTPException(404, 'Keine offline gespeicherten Dateien vorhanden.') from None
+    except FileNotFoundError as error:
+        raise HTTPException(404, str(error)) from None
     except ValueError:
         raise HTTPException(409, 'Das Dokumentenarchiv ist nicht vollständig verfügbar.') from None
     return DocumentDownloadResponse(download)
@@ -1021,7 +1109,7 @@ def macro_page(request, p, error=''):
     return render(request, 'macros', project=p, macro_error=error,
                   macro_state=navigation_macros.get(p), macro_draft=macro_recorder.draft_for(p['id']),
                   recording=recording if recording and recording.project['id'] == p['id'] else None,
-                  macro_supported=not (github_repository(p['url']) or engine.dke_standards.matches(p['url'])
+                  macro_supported=not (release_repository(p['url']) or engine.dke_standards.matches(p['url'])
                                        or engine.obsidian_changelog.matches(p['url'])))
 
 
@@ -1037,7 +1125,7 @@ async def change_project_macros(pid: str, request: Request):
     action = form.get('action')
     try:
         if action == 'start':
-            if github_repository(p['url']) or engine.dke_standards.matches(p['url']) or engine.obsidian_changelog.matches(p['url']):
+            if release_repository(p['url']) or engine.dke_standards.matches(p['url']) or engine.obsidian_changelog.matches(p['url']):
                 raise ValueError('Diese Quelle verwendet einen direkten Datenabruf.')
             await macro_recorder.start(p, engine.BROWSER_CDP_URL, engine.BUSY)
         elif action in ('stop', 'cancel'):
@@ -1089,7 +1177,9 @@ async def config_page(request: Request):
     return await render_settings(request)
 
 async def render_settings(request, history_preview=None):
-    return render(request, 'settings', models=read_json(Path('/config/models.json')).get('models', []), capabilities=read_json(Path('/config/capabilities.json')), config_sources=configuration_sources(), history_preview=history_preview)
+    catalog = model_catalog.cached(model_catalog.connection_key())
+    return render(request, 'settings', catalog=catalog, model_choices=model_catalog.choices(catalog),
+                  searching=model_catalog.running(), capabilities=read_json(Path('/config/capabilities.json')), config_sources=configuration_sources(), history_preview=history_preview)
 
 @app.post('/maintenance/storage')
 @app.post('/settings/storage')
@@ -1214,10 +1304,15 @@ async def save_omlx(request: Request):
     f = await request.form()
     s, secret = persisted_settings(), persisted_credentials()
     sources = configuration_sources()
+    catalog = model_catalog.cached(model_catalog.connection_key())
+    options = model_catalog.choices(catalog)
     try:
         for field in ('omlx_url', 'agent_model', 'vision_model', 'analysis_model'):
             if not sources[field]['readonly']:
                 value = str(f.get(field, '')).strip()
+                if (field in options and catalog.get('fetched') and value and value != s.get(field)
+                        and value not in options[field]):
+                    raise configuration.ConfigurationError('Dieses Modell ist für die Aufgabe aktuell nicht bestätigt. Bitte die Modellauswahl neu laden.')
                 s[field] = (configuration.validate_url if field == 'omlx_url'
                             else configuration.validate_model)(value, field)
         if not sources['omlx_key']['readonly']:
@@ -1233,21 +1328,14 @@ async def save_omlx(request: Request):
 
 @app.post('/settings/models')
 async def models():
-    try:
-        models = await engine.discover_models()
-        save_json(Path('/config/models.json'), {'models': models, 'fetched': now()})
-        if len(models) == 1:
-            s = persisted_settings()
-            sources = configuration_sources()
-            for k in ('agent_model', 'vision_model', 'analysis_model'):
-                if sources[k]['readonly']:
-                    continue
-                if not s.get(k):
-                    s[k] = configuration.validate_model(models[0]['id'], k)
-            save_json(CONFIG, s)
-    except Exception as e:
-        save_json(Path('/config/capabilities.json'), {'error': 'Modellabruf fehlgeschlagen: ' + type(e).__name__})
-    return redirect('/settings')
+    model_catalog.start(engine.discover_models, engine.probe_model, force=True)
+    return RedirectResponse('/settings#ki', 303)
+
+
+@app.get('/api/model-search')
+async def model_search_status():
+    return {'running': model_catalog.running()}
+
 
 @app.post('/settings/test')
 async def test_models():

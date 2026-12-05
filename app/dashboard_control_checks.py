@@ -37,6 +37,15 @@ def add_notice():
     store.execute('INSERT INTO changes VALUES(?,?,?,?,?,?,?,?,?,?)',('notice-change','active','notice','https://example.test/','Visueller Hinweis',stamp,'previous','current','{}','notice-fingerprint'))
 
 
+def add_finding(pid, key, kind):
+    stamp = store.now()
+    store.execute('INSERT INTO runs(id,project_id,started,finished,status,origin) VALUES(?,?,?,?,?,?)',
+                  (key, pid, stamp, stamp, 'success', 'test'))
+    store.execute('INSERT INTO changes VALUES(?,?,?,?,?,?,?,?,?,?)',
+                  (key, pid, key, 'https://example.test/', kind, stamp, 'previous', 'current', '{}', key))
+    return stamp
+
+
 class AutomationBackend(unittest.TestCase):
     def setUp(self):setup(self)
     def tearDown(self):teardown(self)
@@ -97,6 +106,25 @@ class AutomationBackend(unittest.TestCase):
         old=store.one("SELECT * FROM projects WHERE id='paused'");raw=store.CONFIG.read_bytes()
         self.post();self.assertEqual(store.CONFIG.read_bytes(),raw);self.assertEqual(store.one("SELECT * FROM projects WHERE id='paused'"),old)
 
+    def test_bulk_review_is_atomic_idempotent_and_respects_each_project_cutoff(self):
+        active = add_finding('active', 'old-notice', 'Visueller Hinweis')
+        paused = add_finding('paused', 'old-change', 'Inhalt geändert')
+        add_finding('active', 'new-notice', 'Visueller Hinweis')
+        url = '/projects/review-all'
+        fields = {'through.active': active, 'through.paused': paused}
+        self.assertEqual(self.client.post(url, data=fields).status_code, 403)
+        fields['csrf'] = self.csrf
+        for invalid in ('', '9999-01-01T00:00:00+00:00'):
+            response = self.client.post(url, data={**fields, 'through.paused': invalid})
+            self.assertEqual(response.status_code, 400)
+            self.assertEqual(store.rows('SELECT * FROM change_reviews'), [])
+        for _ in range(2):
+            response = self.client.post(url, data=fields, follow_redirects=False)
+            self.assertEqual(response.status_code, 303)
+            self.assertEqual(response.headers['location'], '/?notice=all_reviewed')
+        self.assertEqual({r['change_id'] for r in store.rows('SELECT change_id FROM change_reviews')},
+                         {'old-change', 'old-notice'})
+
     def test_bulk_run_requires_confirmation_and_respects_manual_mode(self):
         path = '/projects/run-all'
         self.assertEqual(self.client.post(path, data={'confirmed': '1'}).status_code, 403)
@@ -151,6 +179,34 @@ class DashboardBrowser(unittest.IsolatedAsyncioTestCase):
         await route.fulfill(status=response.status_code,content_type=response.headers.get('content-type','text/html'),body=response.content)
 
     def active(self):return self.page.locator('[data-project-id=active]')
+
+    async def test_bulk_review_across_filters_and_live_notice_only_state(self):
+        button = self.page.get_by_role('button', name='Alle Änderungen als gelesen markieren')
+        self.assertFalse(await button.is_visible())
+        add_finding('active', 'bulk-change', 'Inhalt geändert')
+        add_finding('paused', 'bulk-notice', 'Visueller Hinweis')
+        await self.page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+        await button.wait_for()
+        await self.page.locator('[data-filter=attention]').click()
+        self.assertTrue(await self.page.locator('[data-project-id=paused]').is_hidden())
+        add_finding('paused', 'bulk-later', 'Visueller Hinweis')
+        await button.click()
+        await self.active().wait_for(state='hidden')
+        self.assertTrue(await button.is_visible())
+        self.assertEqual(await self.page.locator('[data-filter=notices] b').inner_text(), '1')
+        self.assertEqual({r['change_id'] for r in store.rows('SELECT change_id FROM change_reviews')},
+                         {'bulk-change', 'bulk-notice'})
+        self.fail_post = True
+        await button.click()
+        await self.page.locator('.toast[role=alert]').wait_for()
+        self.assertTrue(await button.is_enabled())
+        self.fail_post = False
+        await button.click()
+        await button.wait_for(state='hidden')
+        self.assertEqual(await self.page.locator('[data-filter=notices] b').inner_text(), '0')
+        self.assertEqual(self.posts, ['/projects/review-all'] * 3)
+        await self.page.reload(wait_until='networkidle')
+        self.assertTrue(await button.is_hidden())
 
     async def test_bulk_run_dialog_cancel_and_confirm(self):
         await self.page.set_viewport_size({'width': 390, 'height': 850})

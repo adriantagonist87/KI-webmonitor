@@ -56,6 +56,27 @@ class TransferTests(unittest.TestCase):
   self.assertEqual(store.rows('SELECT * FROM runs'),[])
   self.assertFalse(store.settings()['smtp_enabled']);self.assertEqual(store.credentials()['omlx_key'],'KEEP')
   self.assertTrue((self.root/r['recovery']/'monitor.db').exists())
+ def test_document_analysis_roundtrip_and_legacy_default(self):
+  store.execute("UPDATE projects SET document_analysis=1 WHERE id='alpha'")
+  path,p=self.package(False)
+  self.assertEqual(p['document_analysis'],{'alpha':1})
+  self.select('target-analysis')
+  transfer.import_package(path,p)
+  self.assertEqual(store.one('SELECT document_analysis FROM projects')['document_analysis'],1)
+  del p['document_analysis']
+  transfer.import_package(path,p)
+  self.assertEqual(store.one('SELECT document_analysis FROM projects')['document_analysis'],0)
+ def test_dke_filter_roundtrip_and_default_for_older_exports(self):
+  store.execute("UPDATE projects SET name=?,url=?,domains='www.dke.de',dke_vde_only=0 WHERE id='alpha'",
+                ('DKE - VDE Arbeitsergebnisse',engine.dke_standards.SOURCE))
+  path,p=self.package(False)
+  self.assertEqual(p['dke_vde_only'],{'alpha':0})
+  self.select('target-dke')
+  transfer.import_package(path,p)
+  self.assertEqual(store.one('SELECT dke_vde_only FROM projects')['dke_vde_only'],0)
+  del p['dke_vde_only']
+  transfer.import_package(path,p)
+  self.assertEqual(store.one('SELECT dke_vde_only FROM projects')['dke_vde_only'],1)
  def test_02_zip_history_files_and_idempotence(self):
   text='Originaltext mit Umlauten: äöü. '*20000
   store.execute('UPDATE snapshots SET text=?,text_sha256=? WHERE run_id=?',(text,transfer.hashlib.sha256(text.encode()).hexdigest(),'new'))

@@ -8,9 +8,14 @@ from datetime import datetime,timedelta,timezone
 from urllib.parse import quote,urlsplit,unquote
 import httpx
 import attention
+from dke_standards import VISIBLE_CHANGES, matches as dke_source
+from dke_numbers import sections as dke_sections
 import article_headlines
 import email_reports
 import lan_access
+from project_urls import notification_run_path
+import reader_summary
+import retention
 import site_privacy
 import store
 import telegram_message
@@ -28,6 +33,8 @@ def initialize(c):
         created TEXT NOT NULL,status TEXT NOT NULL,attempts INTEGER NOT NULL DEFAULT 0,
         due_at TEXT NOT NULL,sent_at TEXT,error TEXT,message TEXT NOT NULL)''')
     c.execute('CREATE INDEX IF NOT EXISTS notification_due ON notifications(status,due_at)')
+    c.execute('''CREATE TABLE IF NOT EXISTS notification_run_aliases(
+        linked_id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE)''')
     c.execute("UPDATE notifications SET status='uncertain',error='Neustart während des Versands; Zustellung unklar. Keine automatische Doppelmeldung.' WHERE status='sending'")
 
 
@@ -38,7 +45,7 @@ def enabled(project,s=None):
 
 def relevant_changes(rid):
     result=[]
-    for row in store.rows('SELECT * FROM changes WHERE run_id=? ORDER BY detected,id',(rid,)):
+    for row in store.rows(f'SELECT * FROM {VISIBLE_CHANGES} WHERE run_id=? ORDER BY detected,id',(rid,)):
         if row['previous_id'] is None and row['kind'] in ('Neue Seite','Neues Dokument'):continue
         evidence=json.loads(row['evidence'])
         if attention.priority(row['kind'],evidence)=='attention':result.append((row,evidence))
@@ -58,7 +65,16 @@ def report_url(run):
     origin = (lan_access.public_origin(os.environ.get('KIWM_PUBLIC_URL'))
               or lan_access.lan_origin(os.environ.get('KIWM_LAN_URL')))
     rid = run.get('id')
-    return origin + '/runs/' + quote(rid, safe='') if origin and rid else None
+    if not origin or not rid:
+        return None
+    if run.get('project_id') and run.get('started'):
+        try:
+            start = datetime.fromisoformat(run['started'])
+        except (ValueError, TypeError):
+            start = None
+        if start is not None and start.tzinfo is not None:
+            return origin + notification_run_path(run['project_id'], start.astimezone(store.TZ).date(), rid)
+    return origin + '/runs/' + quote(rid, safe='')
 
 
 def change_text(row, evidence):
@@ -102,11 +118,22 @@ def change_findings(row,evidence,run,titles):
     return findings or [change_text(row,evidence)]
 
 
-def message(project,run,changes):
+def message(project,run,changes,evidence=None):
     lines=['KI-Webmonitor · '+compact(project['name'],180)]
     articles = article_headlines.from_changes([row for row,_ in changes]) if article_headlines.enabled(project.get('prompt')) else None
     if articles is not None:
         lines.extend('• ' + redact(item['title']) for item in articles)
+    elif changes and project.get('dke_vde_only') and dke_source(project['url']):
+        groups = dke_sections((item.get('publication'), change_text(row, item)) for row, item in changes)
+        remaining = MAX_FINDINGS
+        for heading, found in groups.items():
+            if found:
+                lines.append(f'{heading} ({len(found)})')
+                preview = found[:remaining]
+                lines.extend('• ' + item for item in preview)
+                remaining -= len(preview)
+                if len(found) > len(preview):
+                    lines.append(f'Weitere in der Auswertung: {len(found) - len(preview)}.')
     elif changes:
         titles={}
         findings=list(dict.fromkeys(
@@ -117,6 +144,13 @@ def message(project,run,changes):
             lines.append(f'+ {extra} weitere ' + ('Änderung' if extra == 1 else 'Änderungen') + ' in der Auswertung.')
     if run['status'] in ('failed','partial'):
         lines.append('Prüfung fehlgeschlagen' if run['status']=='failed' else 'Prüfung unvollständig')
+    if run['status']=='partial' and isinstance(evidence,dict):
+        gaps = reader_summary.document_gap_lines(evidence, limit=2)
+        if gaps:
+            count = reader_summary.document_coverage_count(evidence['document_check'])
+            if count:
+                lines.append(count)
+            lines.extend(compact(line,340) for line in gaps)
     return telegram_message.compose(lines, project['url'], report_url(run))
 
 
@@ -130,9 +164,16 @@ def queue_run(rid):
         articles=article_headlines.from_changes([row for row,_ in changes])
         if articles==[]:return
     if not changes and run['status']=='success':return
+    evidence=None
+    if run['status']=='partial':
+        try:
+            path=retention._safe(store.DATA,f'artifacts/{rid}/evidence.json',('artifacts',))
+            evidence=store.read_json(path)
+        except (OSError,ValueError):
+            pass
     stamp=store.now()
     store.execute('''INSERT OR IGNORE INTO notifications(id,run_id,project_id,created,status,due_at,message)
-        VALUES(?,?,?,?,'queued',?,?)''',(store.uid(),rid,project['id'],stamp,stamp,message(project,run,changes)))
+        VALUES(?,?,?,?,'queued',?,?)''',(store.uid(),rid,project['id'],stamp,stamp,message(project,run,changes,evidence)))
 
 
 async def dispatch_one():

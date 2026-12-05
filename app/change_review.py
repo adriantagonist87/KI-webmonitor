@@ -8,6 +8,7 @@ import stat
 from urllib.parse import urldefrag, urlsplit
 import store
 from document_inventory import document_identity
+from document_types import MAX_ORIGINAL_BYTES
 from store import one,execute,now,event,db
 
 
@@ -35,7 +36,7 @@ def _verified_original(snapshot):
         descriptor=os.open(rel.name,os.O_RDONLY|os.O_NOFOLLOW,dir_fd=descriptor)
         with os.fdopen(descriptor,'rb') as source:
             info=os.fstat(source.fileno())
-            return (stat.S_ISREG(info.st_mode) and 0<=info.st_size<=30*1024**2
+            return (stat.S_ISREG(info.st_mode) and 0<=info.st_size<=MAX_ORIGINAL_BYTES
                     and hashlib.file_digest(source,'sha256').hexdigest()==expected)
     except (OSError,ValueError):
         return False

@@ -53,11 +53,35 @@ class WeeklyReport(unittest.TestCase):
         self.assertNotIn('Hinweise',html+bundle['text'])
         self.assertIn('13 überwachte Quellen',bundle['text'])
         soup=BeautifulSoup(html,'html.parser')
-        self.assertEqual([cell.get_text(strip=True) for cell in soup.select('[data-change-table] th')],['Quelle','Änderung'])
+        self.assertEqual([h.get_text(strip=True) for h in soup.select('[data-item-title]')], [
+            'Neue Verwaltungsvorschrift zu Werbeanlagen erkannt.', 'Neue VDE-Norm in der Normenbibliothek erkannt.'])
         self.assertEqual(len(soup.select('[data-change-project-id]')),2)
         table=soup.select_one('[data-quiet-columns]');self.assertEqual(len(table.find('tr',recursive=False).find_all('td',recursive=False)),3)
         self.assertEqual(len(soup.select('[data-project-id]')),13)
         self.assertEqual(len(table.select('[data-project-id]')),11)
+    def test_titles_group_notes_and_preserve_designations_and_article_titles(self):
+        m=model()
+        project=m['projects']['0']
+        project.update(message='4 relevante Änderungen', document_titles=['Plan · Anlage A'],
+                       details=['Plan · Anlage A · Datum korrigiert (S. 2, Vorfassung S. 1)',
+                                'Neue Dateifassung · Plan · Anlage A',
+                                'Neu in der Kategorie · VdS 6026 : 2026-12 (ENTWURF) „Videokameras zur Brandüberwachung“',
+                                'Katalogeintrag geändert · DIN VDE 0833-1:2026-12 · Gefahrenmeldeanlagen · Norm (gültig)'])
+        article='DIN im Gespräch: Planung · Teil 2'
+        m['projects']['1'].update(message='Neuer Artikel',details=[article])
+        distribution,_=reports.for_distribution(m,{'tag_ids':[], 'project_ids':['0','1'],'alias':'QA'})
+        for value in (m,distribution):
+            bundle=reports.render(value)
+            soup=BeautifulSoup(bundle['html'],'html.parser')
+            headings=soup.select('[data-item-title]')
+            self.assertEqual([n.get_text(strip=True) for n in headings],
+                             ['Plan · Anlage A','Videokameras zur Brandüberwachung','Gefahrenmeldeanlagen',article])
+            self.assertEqual([n.get_text(' ',strip=True) for n in headings[0].parent.select('li')],
+                             ['Datum korrigiert (S. 2, Vorfassung S. 1)','Neue Dateifassung'])
+            self.assertIn('VdS 6026 : 2026-12 (ENTWURF)', headings[1].parent.get_text())
+            self.assertIn('DIN VDE 0833-1:2026-12',headings[2].parent.get_text())
+            self.assertIn('Plan · Anlage A\n• Datum korrigiert (S. 2, Vorfassung S. 1)\n• Neue Dateifassung',bundle['text'])
+
     def test_04_later_failed_run_does_not_hide_change(self):
         m=model();p=m['projects']['1'];self.assertEqual(p['category'],'changed');self.assertIn('Bot-Schutz',p['problem'])
         bundle=reports.render(m)

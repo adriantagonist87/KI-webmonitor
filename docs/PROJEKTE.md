@@ -87,7 +87,7 @@ enthalten solche Aufträge und Beispiele für Login, Akkordeons und Listen.
 
 Der Agent ist ein begrenzter Browserauftrag, keine Garantie für jede beliebige
 Webseite. Pro Lauf gelten derzeit 30 Seiten, 30 bestätigte Abschnitte,
-128 Dateiversuche und 30 MB je Originaldatei sowie Schritt-/Zeitgrenzen.
+128 Dateiversuche und 50 MiB je Originaldatei sowie Schritt-/Zeitgrenzen.
 Bei größeren endlichen Beständen Projekte nach sachlichen Kategorien teilen;
 Dateien nicht stillschweigend auslassen. CAPTCHA, neue Zwei-Faktor-Abfragen,
 entzogene Berechtigungen und spezielle schreibende Webseiten-APIs können

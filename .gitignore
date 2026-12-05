@@ -1,4 +1,5 @@
 # Laufzeitdaten und private Installation
+/.codex-attachments/
 /data/
 /secrets/
 /backups/

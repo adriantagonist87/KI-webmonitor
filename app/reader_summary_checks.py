@@ -117,12 +117,44 @@ class ReaderSummaries(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(reader_summary.verified_summary({**self.evidence, field: value}))
 
     async def test_incomplete_sources_cannot_produce_quiet_report(self):
-        self.evidence['document_check']['failed'] = [{'url': self.url}]
+        self.evidence['document_check'].update(found=4, failed=[{
+            'url': self.url + 'standards.pdf', 'title': 'Baufachliche Standards', 'error': 'Datei zu groß'}])
         with patch.object(engine, 'llm', new_callable=AsyncMock) as model:
             result = await engine.create_summary(self.evidence, 'test')
         model.assert_not_awaited()
         self.assertIn('Ein Dokument konnte nicht geprüft werden', result)
+        self.assertIn('3 von 4 Dateien geprüft', result)
+        self.assertIn('Baufachliche Standards</a> (Datei zu groß)', result)
         self.assertNotIn('unverändert', result)
+
+    async def test_relinked_pdf_is_counted_as_changed_when_another_download_fails(self):
+        before = self.url + 'ta-2025.pdf'
+        after = self.url + 'ta-2025-1.pdf'
+        missing = self.url + 'rundschreiben-19.pdf'
+        unchanged = [dict(url=self.url + f'doc-{index}.pdf', status='checked',
+                          extraction={'original_sha256_verified': True, 'comparison_status': 'unchanged'})
+                     for index in range(58)]
+        replacement = {'url': after, 'status': 'checked', 'hashes': {'id': 'new', 'sha256': 'b'*64},
+                       'extraction': {'original_sha256_verified': True, 'comparison_status': 'baseline'}}
+        failure = {'url': missing, 'title': 'Rundschreiben Nr. 19', 'status': 'failed', 'error': 'HTTP 520'}
+        pair = {'before': before, 'after': after, 'title': 'Technische Anforderungen Mittelspannung',
+                'current_snapshot_id': 'new', 'current_sha256': 'b'*64, 'previous_sha256': 'a'*64}
+        self.evidence.update(document_check={'found': 60, 'checked': 59, 'failed': [failure],
+                                             'documents': [*unchanged, replacement, failure]},
+                             agent={'complete': False, 'pending': ['Rundschreiben Nr. 19 nicht geprüft']},
+                             errors=[f'Dokument nicht geprüft: {missing} (HTTP 520)'],
+                             changes=[{'kind': 'Links geändert', 'url': self.url, 'evidence': {
+                                 'document_relinks': {'complete': True, 'files': [pair]},
+                                 'ai_assessment': {'relevance': 'relevant'}, 'links_added': [after]}}])
+        self.evidence['observations'][0]['metadata'] = {'links': [{'url': missing}]}
+        with patch.object(engine, 'llm', new_callable=AsyncMock) as model:
+            result = await engine.create_summary(self.evidence, 'test')
+        model.assert_not_awaited()
+        self.assertTrue(result.startswith('Neue Dateifassung · '))
+        self.assertIn('Technische Anforderungen Mittelspannung', result)
+        self.assertIn('58 unverändert · 1 neue Dateifassung · 1 ungeprüft', result)
+        self.assertIn('Rundschreiben Nr. 19</a> (HTTP 520)', result)
+        self.assertNotIn('59 unverändert', result)
 
     async def test_open_difference_links_to_affected_source(self):
         self.evidence['changes'] = [{'kind': 'Links geändert', 'url': self.url,
