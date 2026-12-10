@@ -64,6 +64,116 @@ class GitHubReleaseChecks(unittest.IsolatedAsyncioTestCase):
         run = store.one('SELECT * FROM runs WHERE id=?', (rid,))
         return run, model
 
+    async def test_short_page_feed_accepts_inclusive_record_limit(self):
+        project = {'domains': 'example.org'}
+        for size in (99, 100):
+            cfg = {'url':'https://example.org/releases', 'ende':'kurze_seite', 'anzahl':size}
+            feed = engine.release_feed.from_prompt('Versionsbericht\n```versionsliste\n'+json.dumps(cfg)+'\n```', project, engine.allowed)
+            for count in (1200, 1201):
+                def serve(request):
+                    start = (int(request.url.params['page']) - 1) * size
+                    return httpx.Response(200, json=[record(str(i), draft=True) for i in range(start, min(start + size, count))])
+                with self.subTest(size=size, count=count):
+                    async with httpx.AsyncClient(transport=httpx.MockTransport(serve)) as client:
+                        if count == 1200:
+                            self.assertEqual(await feed.fetch(client), [])
+                        else:
+                            with self.assertRaises(RuntimeError):
+                                await feed.fetch(client)
+
+    async def test_context_heading_scopes_features_and_preserves_full_notes_for_fix_check(self):
+        notes = '## Fixed\n- Fixed a tooltip.\n## Upgrade\n### Compatibility\n- Use the existing option to keep the smaller format.'
+        def respond(messages, *args, **kwargs):
+            if messages[0]['content'] == github.RELEASE_PROMPT:
+                blocks = json.loads(messages[1]['content'])['abschnitte']
+                self.assertEqual([b['section'] for b in blocks], ['Fixed'])
+                return answer([], fixes=[blocks[0]['id']])
+            self.assertEqual(messages[1]['content'], notes)
+            return {'choices':[{'message':{'content':'{"other_quote":null}'}}]}
+        model = AsyncMock(side_effect=respond)
+        findings = await github.summarize_release({'tag':'v1', 'notes':notes}, 'Neue Funktionen', model, 'test', str,
+                                                  context_sections={'upgrade'})
+        self.assertEqual(findings['features'], [])
+        self.assertTrue(findings['has_fixes'])
+        self.assertEqual(model.await_count, 2)
+
+    async def test_unfinished_quoted_option_is_retried(self):
+        broken = {**FEATURE, 'text': 'Ein Format, das über die App-Option „4-bit'}
+        complete = {**FEATURE, 'text': 'Das Format lässt sich mit „4-bit“ aktivieren.'}
+        model = AsyncMock(side_effect=[answer([broken]), answer([complete])])
+        blocks = [{'id': 1, 'source': 'Select 4-bit in the app.'}, {'id': 2, 'source': 'Fixed a tooltip.'}]
+        features, _, _ = await github.analyze_batch(blocks, {'tag':'v1'}, 'Neue Funktionen', [], model, 'test')
+        self.assertEqual(model.await_count, 2)
+        self.assertEqual([item['text'] for item in features], [complete['text']])
+
+    def test_prompt_feed_is_explicit_scoped_and_host_checked(self):
+        project = {'url': URL, 'domains': 'github.com, api.github.com'}
+        def parse(config):
+            return engine.release_feed.from_prompt('Versionsbericht\n```versionsliste\n' + json.dumps(config) + '\n```',
+                                                   project, engine.allowed)
+        endpoint = 'https://api.github.com/repos/example/monitor/releases'
+        feed = parse({'url': endpoint})
+        self.assertEqual(feed.archive_scope(URL), '')
+        self.assertTrue(parse({'url': endpoint, 'felder': {'tag_name': 'version'}}).archive_scope(URL))
+        self.assertTrue(parse({'url': endpoint + '/anders'}).archive_scope(URL))
+        self.assertEqual(feed.task, 'Versionsbericht')
+        self.assertIsNone(engine.release_feed.from_prompt('Lies die Website.', project, engine.allowed))
+        for config in ({'url': 'https://elsewhere.test/versions'}, {'url': endpoint + '?token=x'},
+                       {'url': endpoint, 'anzahl': True}, {'url': endpoint, 'parameter': 'page'},
+                       {'url': endpoint, 'format': {'version': '{version} {link}'}}):
+            with self.subTest(config=config), self.assertRaises(ValueError):
+                parse(config)
+
+    async def test_migration_from_successful_index_and_return_to_legacy(self):
+        import browser_mode
+        await self.run_project(record('v1'))
+        config = {'url': 'https://api.github.com/repos/example/monitor/releases', 'auswertung': 'funktionen',
+                  'format': {'version': '## [{version}]({link})', 'ohne_notizen': 'Keine Notizen im Archiv.'}}
+        task = 'Neue Versionen.\n```versionsliste\n' + json.dumps(config) + '\n```'
+        store.execute("UPDATE projects SET prompt=? WHERE id='github'", (task,))
+        p = store.one("SELECT * FROM projects WHERE id='github'")
+        browser_mode.save(p, {**browser_mode.DEFAULT, 'flow': 'prompt'})
+        feed = engine.release_feed.from_prompt(task, p, engine.allowed)
+        records = [record(tag, html_url=URL+'/tag/'+tag, body='') for tag in ('v2', 'v1', 'v3-rc1')]
+        values = [value for row in records if (value := feed.normalize(row))]
+        async def run():
+            rid = store.enqueue(p['id'])
+            with patch.object(engine.release_feed.Feed, 'fetch', new=AsyncMock(return_value=values)), \
+                    patch.object(engine.project_icons, 'refresh', new=AsyncMock()), \
+                    patch.object(engine, 'llm', new=AsyncMock(side_effect=AssertionError('unexpected model call'))):
+                await engine.run_job(p, rid)
+            self.assertEqual(store.one('select status from runs where id=?', (rid,))['status'], 'success')
+            return store.one('select summary from runs where id=?', (rid,))['summary']
+        self.assertEqual(await run(), '## [v2]('+URL+'/tag/v2)\n\nKeine Notizen im Archiv.')
+        self.assertIn('Keine neue stabile Version', await run())
+        browser_mode.save(p, browser_mode.DEFAULT)
+        repeated, _ = await self.run_project(record('v2'), record('v1'))
+        self.assertIn('Keine neue stabile Version', repeated['summary'])
+        self.assertEqual(len(store.rows("SELECT * FROM changes WHERE project_id='github'")), 1)
+
+    async def test_foreign_feed_fields_paging_and_untrusted_output(self):
+        cfg = {'url': 'https://versionen.example.org/news', 'felder': {'tag_name': 'version', 'html_url': 'link'},
+               'anzahl': 1, 'ende': 'kurze_seite'}
+        project = {'domains': 'versionen.example.org'}
+        feed = engine.release_feed.from_prompt('Nur Quellenlinks.\n```versionsliste\n'+json.dumps(cfg)+'\n```',
+                                               project, engine.allowed)
+        source = 'https://versionen.example.org/v1'
+        row = record('unused', version='1', link=source)
+        seen = []
+        def respond(request):
+            seen.append(request.url.params['page'])
+            return httpx.Response(200, json=[row] if len(seen)==1 else [])
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            found = await feed.fetch(client)
+        self.assertEqual(seen, ['1','2'])
+        self.assertEqual(found[0]['tag'], '1')
+        self.assertEqual(found[0]['url'], source)
+        with self.assertRaises(ValueError):
+            feed.normalize({**row, 'link':'https://elsewhere.example/item'})
+        model = AsyncMock(return_value={'choices':[{'finish_reason':'stop','message':{'content':'[falsch](https://elsewhere.example/x)'}}]})
+        with self.assertRaises(RuntimeError):
+            await feed.model_report('neu', found, 1, model, 'test', str)
+
     def test_provider_url_and_prerelease_filters(self):
         self.assertEqual(github.repository(URL + '/'), REPO)
         for url in (URL + '/tag/v1', URL + '?query=1', URL.replace('github.com', 'github.com.evil.test')):
@@ -74,6 +184,33 @@ class GitHubReleaseChecks(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(github.stable_release(record('v1.2.3', name='New beta features now available'), REPO))
         with self.assertRaises(ValueError):
             github.stable_release(record('v1.2.3', prerelease=None), REPO)
+
+    async def test_source_schema_uses_current_ids_and_preserves_checks_on_legacy_servers(self):
+        response = answer([], fixes=[19])
+        model = AsyncMock(side_effect=[RuntimeError('oMLX HTTP 422'), response])
+        batch = [{'id':19, 'source':'Fixed the spelling.', 'section':'Fixed'}]
+        self.assertEqual(await github.analyze_batch(batch, {'tag':'v1'}, 'Prüfe die Quellen.', [], model, 'local'),
+                         ([], True, False))
+        first, fallback = model.await_args_list
+        props = first.kwargs['response_format']['json_schema']['schema']['properties']
+        self.assertEqual(props['fixes']['items']['enum'], [19])
+        self.assertNotIn('response_format', fallback.kwargs)
+        with self.assertRaises(ValueError):
+            github.decode_changes(answer([], fixes=[20]), batch)
+
+    async def test_prompt_flow_uses_browser_on_release_url_and_skips_api_index_as_baseline(self):
+        import browser_mode
+        await self.run_project(record('v1'))
+        project = store.one('SELECT * FROM projects WHERE id=?', ('github',))
+        browser_mode.save(project, {'mode':'standard', 'entry_url':'', 'flow':'prompt'})
+        self.assertEqual(browser_mode.get(project)['flow'], 'prompt')
+        self.assertIsNone(engine.previous_in_scope('github','next',URL,'css:main')[0])
+        with patch.object(engine, 'settings', return_value={k:'local' for k in ('analysis_model','vision_model','agent_model')}), \
+                patch.object(engine, 'async_playwright', side_effect=RuntimeError('Browser gestartet')), \
+                patch.object(github, 'monitor', new_callable=AsyncMock) as specialized:
+            with self.assertRaisesRegex(RuntimeError,'Browser gestartet'):
+                await engine.monitor(project,'next')
+            specialized.assert_not_awaited()
 
     async def test_pagination_uses_only_the_fixed_api_host(self):
         requests = []
@@ -235,6 +372,14 @@ class GitHubReleaseChecks(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(github.no_features_note(result), 'Keine neuen Features in den Release Notes genannt.')
         self.assertIn('a new backup component version', result['other_quote'])
         model.assert_awaited_once()
+
+    async def test_rewrites_for_discarded_fixes_never_enter_report(self):
+        candidates = [{'text': t, 'sources': [t]} for t in ('Zusätzliche Ansicht', 'Reparierter Import')]
+        verdict = {'labels':['keep','fix'], 'gekuerzt':{'0':'Neue Ansicht', '1':'{}'}}
+        model = AsyncMock(return_value={'choices':[{'message':{'content':json.dumps(verdict)}}]})
+        kept, fixes, _ = await github.verify_features(candidates, model, 'local')
+        self.assertEqual([item['text'] for item in kept], ['Neue Ansicht'])
+        self.assertTrue(fixes)
 
     async def test_final_selection_retains_concrete_features_and_removes_a_repair(self):
         candidates = [{'text': text, 'sources': [text]} for text in ('Neue Exportfunktion', 'Korrigierter Neustart', 'Neue Filter')]

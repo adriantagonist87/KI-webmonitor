@@ -1,6 +1,6 @@
 """ENV overrides stay read-only and never enter saved UI files or exports.
 
-Run in the app image. Synthetic values only; no external services or scheduler.
+Run in the app image with synthetic values and no external services.
 """
 import asyncio
 import os
@@ -112,7 +112,7 @@ class ConfigurationUI(unittest.TestCase):
     def test_04_search_and_role_choices_keep_active_models_until_saved(self):
         with patch.object(model_catalog, 'start') as start:
             self.assertEqual(self.post('/settings/models').headers['location'], '/settings#ki')
-            start.assert_called_once_with(engine.discover_models, engine.probe_model, force=True)
+            start.assert_called_once_with(engine.discover_models, engine.probe_model)
         key = model_catalog.connection_key()
         entries = [{'id': 'Text', 'model_type': 'llm'}, {'id': 'Vision', 'model_type': 'vlm'},
                    {'id': 'Embed', 'model_type': 'embedding'}, {'id': 'Audio', 'model_type': 'audio_stt'},
@@ -120,7 +120,7 @@ class ConfigurationUI(unittest.TestCase):
         async def probe(role, model):
             return {'ok': model == 'Text' or role != 'agent_model'}
         probe = AsyncMock(side_effect=probe)
-        asyncio.run(model_catalog.refresh(key, {}, AsyncMock(return_value=entries), probe, False))
+        asyncio.run(model_catalog.refresh(key, AsyncMock(return_value=entries), probe))
         self.assertEqual(probe.await_count, 7)
         self.assertEqual(store.persisted_settings(), self.saved)
         page = BeautifulSoup(self.client.get('/settings').text, 'html.parser')
@@ -132,41 +132,59 @@ class ConfigurationUI(unittest.TestCase):
                                    analysis_model='Text', vision_model='Vision').status_code, 303)
         self.assertEqual(store.settings()['vision_model'], 'Vision')
 
-    def test_08_daily_refresh_reuses_probes_and_removes_missing_models(self):
+    def test_08_manual_search_rechecks_models_and_ignores_old_schedule(self):
         entries = [{'id': 'First'}, {'id': 'Second'}]
         fetch = AsyncMock(return_value=entries)
         probe = AsyncMock(return_value={'ok': True})
         key = model_catalog.connection_key()
         async def run():
             first = model_catalog.start(fetch, probe)
-            self.assertIs(model_catalog.start(fetch, probe, force=True), first)
+            self.assertIs(model_catalog.start(fetch, probe), first)
             await first
             self.assertEqual(probe.await_count, 6)
-            self.assertIsNone(model_catalog.start(fetch, probe))
             catalog = model_catalog.cached(key)
-            catalog['next'] = '2000'
+            catalog['next'] = '2099-12-31T02:00:00+00:00'
             store.save_json(store.CONFIG.with_name('model-catalog.json'), catalog)
             fetch.return_value = [{'id': 'Second'}, {'id': 'Third', 'model_type': 'llm'}]
             await model_catalog.start(fetch, probe)
-            self.assertEqual(probe.await_count, 8)
+            self.assertEqual(fetch.await_count, 2)
+            self.assertEqual(probe.await_count, 11)
             self.assertEqual(set(model_catalog.cached(key)['models']), {'Second', 'Third'})
-            await model_catalog.start(fetch, probe, force=True)
-            self.assertEqual(probe.await_count, 13)
+            self.assertNotIn('next', model_catalog.cached(key))
         asyncio.run(run())
 
     def test_09_failed_search_keeps_only_the_same_connections_last_catalog(self):
         key = model_catalog.connection_key()
         fetch = AsyncMock(return_value=[{'id': 'Confirmed'}])
         probe = AsyncMock(return_value={'ok': True})
-        asyncio.run(model_catalog.refresh(key, {}, fetch, probe, False))
+        asyncio.run(model_catalog.refresh(key, fetch, probe))
         fetch.side_effect = TimeoutError()
-        asyncio.run(model_catalog.refresh(key, model_catalog.cached(key), fetch, probe, True))
+        asyncio.run(model_catalog.refresh(key, fetch, probe))
         catalog = model_catalog.cached(key)
         self.assertIn('error', catalog)
+        self.assertNotIn('next', catalog)
         self.assertEqual(model_catalog.choices(catalog)['vision_model'], ['Confirmed'])
         with self.overrides():
             self.assertEqual(model_catalog.cached(model_catalog.connection_key()), {})
         self.assertNotIn(self.saved_secrets['omlx_key'], store.CONFIG.with_name('model-catalog.json').read_text())
+
+    def test_10_idle_scheduler_and_settings_do_not_start_overdue_model_search(self):
+        stamp = '2026-12-08T02:00:00+00:00'  # 03:00 in Berlin
+        store.save_json(store.CONFIG.with_name('model-catalog.json'),
+                        {'connection': model_catalog.connection_key(), 'models': {}, 'next': stamp})
+        with patch.object(model_catalog, 'start') as start:
+            with patch.object(engine, 'now', return_value=stamp), \
+                 patch.object(engine, 'scheduled_report'), \
+                 patch.object(engine, 'storage_maintenance') as maintenance, \
+                 patch.object(asyncio, 'sleep', side_effect=asyncio.CancelledError):
+                with self.assertRaises(asyncio.CancelledError):
+                    asyncio.run(engine.scheduler())
+                maintenance.assert_awaited_once()
+            page = BeautifulSoup(self.client.get('/settings').text, 'html.parser')
+            button = page.select_one('form[method="post"][action="/settings/models"] button')
+            self.assertFalse(button.has_attr('disabled'))
+            self.assertEqual(self.client.get('/api/model-search').json(), {'running': False})
+            start.assert_not_called()
 
     def test_05_invalid_ui_configuration_is_atomic_and_errors_do_not_echo_values(self):
         before = (store.CONFIG.read_bytes(), store.SECRETS.read_bytes())

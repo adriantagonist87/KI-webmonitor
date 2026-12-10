@@ -1,0 +1,13 @@
+<p class="schedule-target"><span>Vorgesehener globaler Zeitplan</span><strong>{{impact.target}}</strong><small>Europe/Berlin</small></p>
+{% if impact.projects %}
+<h3>Eigener Zeitplan · {{impact.projects|length}} {{'Projekt' if impact.projects|length == 1 else 'Projekte'}}</h3>
+<p>Beim Überschreiben folgen diese Projekte künftig dem globalen Zeitplan.</p>
+<ul class="schedule-impact-list">
+  {% for p in impact.projects %}<li>
+    <strong>{{p.name}}</strong>{% if p.paused %} <span class="muted">(pausiert)</span>{% endif %}
+    <span>Bisher: {{p.current}}{% if p.current == impact.target %} · bereits dieselbe Prüfzeit{% endif %}</span>
+  </li>{% endfor %}
+</ul>
+{% else %}
+<p>Kein Projekt verwendet einen individuellen Zeitplan.</p>
+{% endif %}

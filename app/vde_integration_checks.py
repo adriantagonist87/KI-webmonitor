@@ -182,18 +182,19 @@ class CollectionIntegrationTests(unittest.TestCase):
         self.assertEqual(len(store.rows('SELECT * FROM changes')), 1)
         self.assertEqual(len(store.rows('SELECT * FROM change_reviews')), 1)
 
-    def test_05_v5_archive_roundtrip_preserves_index_and_configuration_excludes_history(self):
+    def test_05_current_archive_roundtrip_preserves_index_and_configuration_excludes_history(self):
         records = [record('a'), record('b')]
         self.archive_index('baseline', records)
         state = self.persist(records)
         configuration = self.base / 'configuration.json'
         config = transfer.export_to(configuration)
-        self.assertEqual(config['version'], 5)
+        self.assertEqual(config['version'], transfer.CONFIG_VERSION)
         self.assertIsNone(config['history'])
         self.assertFalse(config.get('collection_indexes'))
         self.assertNotIn(STATE_KEY.encode(), configuration.read_bytes())
         archive = self.base / 'archive.zip'
         exported = transfer.export_to(archive, history=True)
+        self.assertEqual(exported['version'], transfer.VERSION)
         self.assertEqual(exported['collection_indexes'],
                          [{'key': STATE_KEY, 'value': json.dumps(state, ensure_ascii=False)}])
         payload = transfer.read_package(archive)
@@ -212,10 +213,16 @@ class CollectionIntegrationTests(unittest.TestCase):
     def test_06_actual_v4_configuration_shape_without_index_field_remains_valid(self):
         self.archive_index('baseline', [record('a')]); self.persist([record('a')])
         path = self.base / 'configuration-v4.json'
-        payload = transfer.export_to(path)
+        current = transfer.export_to(path)
+        payload = {key: current[key] for key in (
+            'format', 'created_at', 'kind', 'settings', 'credentials', 'tag_registry',
+            'project_icons', 'site_auth', 'content_scopes', 'history', 'files',
+        )}
         payload['version'] = 4
-        payload.pop('collection_indexes')
-        # All remaining configuration fields have the real pre-index v4 shape.
+        payload['projects'] = [{key: project[key] for key in (
+            'id', 'name', 'url', 'prompt', 'domains', 'cron', 'enabled',
+            'created', 'color', 'tags', 'use_global_schedule', 'schedule_config',
+        )} for project in current['projects']]
         self.assertIsNone(payload['history']); self.assertEqual(payload['files'], {})
         path.write_bytes(transfer.dump(payload))
         legacy = transfer.read_package(path)

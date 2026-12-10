@@ -28,7 +28,6 @@ from comparison_validity import usable_snapshot
 import site_access
 import scheduling
 import configuration
-import model_catalog
 import report_schedule
 import site_privacy
 import site_safety
@@ -49,6 +48,7 @@ from document_types import (DOC_EXT, DOC_MEDIA, MAX_ORIGINAL_BYTES, MAX_ORIGINAL
 import email_reports
 import reader_summary
 import document_analysis
+import document_names
 import article_headlines
 import collection_index
 import vds_catalog
@@ -60,6 +60,13 @@ import navigation_macros
 import vde_norms
 import notifications
 import github_releases
+import release_feed
+import structured_output
+import project_prompt
+import prompt_source
+import prompt_layout
+import catalog_table
+import edition_tables
 import obsidian_changelog
 import dke_standards
 from collection_scan import scan_collection
@@ -331,7 +338,7 @@ def summary_evidence(evidence):
             detail['text_diff']=detail['text_diff'][:limit];detail['diff_truncated']=True
         item['evidence']=detail;changes.append(item)
         if change_priority(c['kind'],detail)=='attention':
-            catalog_changes = vds_catalog.list_changes(c, detail)
+            catalog_changes = vds_catalog.list_changes(c, detail) if evidence.get('controller') != 'project-prompt' else []
             if catalog_changes:
                 detail['vds_catalog_changes'] = site_privacy.redact_payload(catalog_changes)
             assessment=detail.get('ai_assessment') or {}
@@ -361,11 +368,17 @@ def source_coverage(observations, start_url):
 
 
 async def create_summary(evidence, model):
-    verified = reader_summary.verified_summary(evidence)
+    prompt_flow = evidence.get('controller') == 'project-prompt'
+    articles = evidence.get('artikelliste')
+    if prompt_flow and articles and articles['vollstaendig'] and not evidence.get('errors'):
+        layout = prompt_layout.parse(evidence['task'])
+        if layout is not None:
+            return prompt_layout.render(layout, articles)
+    verified = project_prompt.quiet_statement(evidence) if prompt_flow else reader_summary.verified_summary(evidence)
     if verified is not None and not unknown_report_links(verified, evidence):
         return verified
     counts = reader_summary.document_counts(evidence)
-    partial = reader_summary.partial_document_summary(evidence, counts)
+    partial = None if prompt_flow else reader_summary.partial_document_summary(evidence, counts)
     if partial and not unknown_report_links(partial, evidence):
         return partial
     coverage = reader_summary.coverage_note(evidence)
@@ -373,15 +386,19 @@ async def create_summary(evidence, model):
     prepared = summary_evidence(evidence)
     if counts is not None:
         prepared['document_comparison_counts'] = counts
-    if (coverage or pending) and reader_summary.PREFIX in evidence.get('task', '') and not prepared['relevant_change_count'] and not prepared['first_captures']:
+    if not prompt_flow and (coverage or pending) and reader_summary.PREFIX in evidence.get('task', '') and not prepared['relevant_change_count'] and not prepared['first_captures']:
         notices = [coverage] if coverage else []
         if pending:
             notices.append('Änderung festgestellt. Die fachliche Bedeutung ist noch offen.')
             notices.extend(reader_summary._source('Betroffene Quelle', url) for url in pending)
         return '\n\n'.join(notices)
-    messages=[{'role':'system','content':REPORT_PROMPT+'\nAktueller Pruefzeitpunkt: '+datetime.now(TZ).isoformat()},
-              {'role':'user','content':json.dumps(prepared,ensure_ascii=False)}]
-    documents = reader_summary.mixed_document_lines(evidence)
+    if prompt_flow:
+        messages = project_prompt.report_messages(evidence, prepared)
+        documents = []
+    else:
+        messages=[{'role':'system','content':REPORT_PROMPT+'\nAktueller Pruefzeitpunkt: '+datetime.now(TZ).isoformat()},
+                  {'role':'user','content':json.dumps(prepared,ensure_ascii=False)}]
+        documents = reader_summary.mixed_document_lines(evidence)
     if documents and not unknown_report_links('\n\n'.join(documents), evidence):
         messages[0]['content'] += ('\nDie Anwendung zeigt die archivierten Dateinamen aus document_relinks bereits im '
             'Berichtseinstieg. Beschreibe nur weitere belegte Änderungen, beispielsweise einen geänderten oder '
@@ -403,8 +420,10 @@ async def create_summary(evidence, model):
                     if documents and answer.strip() == 'KEIN WEITERER BEFUND':
                         return '\n\n'.join([*notes, *documents])
                     return '\n\n'.join([*notes, *documents, answer])
+                messages.append({'role':'assistant','content':'Entwurf wegen unbelegter Quellenlinks verworfen.'})
                 messages.append({'role':'user','content':'Der Bericht enthält Quellenlinks, die in den Belegen nicht vorkommen. Erstelle ihn vollständig neu. Übernimm die exakten URL-Zeichenfolgen aus observations[].metadata.links jeweils passend zum Linktitel oder die URL der gelesenen Quelle. Erzeuge niemals Artikelpfade aus Überschriften. Behalte das verlangte Ausgabeformat bei. Unbelegte Links der verworfenen Fassung: '+json.dumps(unsupported[:12],ensure_ascii=False)})
                 continue
+        messages.append({'role':'assistant','content':'Kein vollständiger Entwurf verfügbar.'})
         messages.append({'role':'user','content':'Die vorige Generierung war leer oder abgeschnitten. Erstelle den Bericht vollstaendig neu, spare doppelte Listen und Nebenbemerkungen. Beachte das ausdruecklich verlangte Ausgabeformat und die gewuenschte Sichtbarkeit. Verlangte Originalauszuege vollstaendig beibehalten; nicht eigenmaechtig kuerzen oder in Klappbereiche verschieben. Ohne besondere Formatvorgabe Hauptbefund maximal 120 Woerter. Gib nur den fertigen Bericht aus.'})
     raise RuntimeError('KI-Bericht leer, abgeschnitten oder mit unbelegten Quellenlinks; keine freigegebene Auswertung verfuegbar')
 
@@ -421,9 +440,15 @@ async def probe_model(role, model):
         return {'ok': False, 'error': 'Kein Modell zugewiesen'}
     try:
         if role == 'analysis_model':
-            r = await llm([{'role': 'user', 'content': 'Answer exactly MONITOR_TEXT_OK'}], model, max_tokens=128)
+            schema = structured_output.record({'changed': structured_output.array({'type': 'integer'}),
+                                               'unchanged': structured_output.array({'type': 'integer'})})
+            r = await structured_output.request(llm, [{'role': 'user', 'content':
+                'Vergleiche vorher und nachher. Quelle 7: vorher blau, nachher rot. '
+                'Quelle 13: vorher gelb, nachher gelb. Antworte nur als JSON. '
+                'changed enthält die IDs der geänderten Quellen, unchanged die IDs der unveränderten Quellen.'}],
+                model, 'comparison_probe', schema, max_tokens=256, temperature=0)
             answer = content(r)
-            ok = 'MONITOR_TEXT_OK' in answer
+            ok = structured_output.model_json(r) == {'changed': [7], 'unchanged': [13]}
         elif role == 'agent_model':
             tool = {'type': 'function', 'function': {'name': 'monitor_probe', 'description': 'Return the supplied number', 'parameters': {'type': 'object', 'properties': {'value': {'type': 'integer'}}, 'required': ['value'], 'additionalProperties': False}}}
             messages = [{'role': 'user', 'content': 'Call monitor_probe with value 7, then repeat the code returned by the tool.'}]
@@ -520,7 +545,10 @@ def previous_in_scope(project_id, rid, url, scope):
         return None,False
 
     candidates=rows("SELECT s.* FROM snapshots s JOIN runs r ON r.id=s.run_id WHERE s.project_id=? AND s.url=? AND s.run_id<>? AND r.status IN ('success','partial') ORDER BY s.captured DESC",(project_id,url,rid))
-    previous=next((candidate for candidate in candidates if usable_snapshot(candidate)),None)
+    index_prefixes = (github_releases.INDEX, obsidian_changelog.INDEX, dke_standards.INDEX, vds_category.INDEX, 'atom-v1:', 'edition-tables-v1:', 'catalog-table-v1:')
+    previous=next((candidate for candidate in candidates
+                   if not (candidate['kind']=='page' and not candidate['html'] and candidate['text'].startswith(index_prefixes))
+                   and usable_snapshot(candidate)),None)
     if not previous and scope is None and urlsplit(url).path.lower().endswith(DOC_EXT):
         # Compare numeric cache-token aliases without changing the requested/cited URL.
         previous=previous_document(project_id,rid,url)
@@ -870,22 +898,80 @@ def capture_html_copy(html,page_url):
     return soup
 
 
+def direct_source(url, flow, prompt=''):
+    """Direct readers skip the browser and cannot replay a navigation macro."""
+    if flow == 'prompt':
+        if release_feed.declared(prompt):
+            return release_feed
+        if prompt_source.block(prompt, 'atomliste'):
+            return obsidian_changelog
+        if prompt_source.block(prompt, 'ausgabentabellen'):
+            return edition_tables
+        return None
+    if dke_standards.matches(url):
+        return dke_standards
+    if obsidian_changelog.matches(url):
+        return obsidian_changelog
+    if github_releases.repository(url):
+        return github_releases
+    return None
+
+
+def validate_prompt_source(task, project):
+    sources = [reader for reader in (
+        release_feed.from_prompt(task, project, allowed),
+        obsidian_changelog.settings(task, project, allowed),
+        edition_tables.settings(task, project),
+        catalog_table.settings(task, project),
+        prompt_source.block(task, 'artikelliste'),
+        prompt_source.collection(task),
+    ) if reader is not None]
+    if prompt_layout.parse(task) is not None and not any(prompt_source.block(task, kind) for kind in
+            ('atomliste', 'katalogtabelle', 'ausgabentabellen', 'artikelliste')):
+        raise ValueError('Die Berichtsvorlage benötigt eine Artikel-, Atom-, Katalog- oder Ausgabentabelle.')
+    if len(sources) > 1:
+        raise ValueError('Ein Projektauftrag kann nur eine strukturierte Quellenart verwenden.')
+    if prompt_source.block(task, 'artikelliste'):
+        article_headlines.matchers(task, project['url'])
+
+
 async def monitor(project, rid):
     domains=[x.strip().lower() for x in project['domains'].split(',') if x.strip()]
     if not allowed(project['url'],domains): raise RuntimeError('Start-URL liegt ausserhalb des erlaubten Bereichs')
     s=settings()
     if shutil.disk_usage(DATA).free<1024*1024*1024: raise RuntimeError('Weniger als 1 GB freier Archivspeicher')
-    if dke_standards.matches(project['url']):
+    visual_config=browser_mode.get(project)
+    prompt_flow=visual_config.get('flow')=='prompt'
+    if prompt_flow:
+        validate_prompt_source(project['prompt'], project)
+    required_collection = prompt_source.collection(project['prompt']) if prompt_flow else None
+    source = direct_source(project['url'], visual_config.get('flow'), project['prompt'])
+    if prompt_flow and source:
+        if visual_config['mode'] != 'standard' or navigation_macros.active(project):
+            raise ValueError('Ein direkter Datenabruf erfordert den Standardmodus ohne aktives Browser-Makro.')
+        access = site_access.public_config(project['id'])
+        if access and access['enabled']:
+            raise ValueError('Ein Auftrag mit Webseitenanmeldung benötigt einen Browserablauf.')
+    if source is edition_tables:
+        return await edition_tables.monitor(project, rid, edition_tables.settings(project['prompt'],project), allowed)
+    if source is release_feed:
+        feed = release_feed.from_prompt(project['prompt'], project, allowed)
+        if visual_config['mode'] != 'standard' or navigation_macros.active(project):
+            raise ValueError('Die öffentliche Versionsliste verwendet den Standardmodus ohne aktives Browser-Makro.')
+        return await github_releases.monitor(project, rid, None, llm, s.get('analysis_model'), redact_text, feed=feed)
+    if source is dke_standards:
         return await dke_standards.monitor(project, rid)
-    if obsidian_changelog.matches(project['url']):
-        return await obsidian_changelog.monitor(project, rid, llm, s.get('analysis_model'), redact_text)
-    repo = github_releases.repository(project['url'])
-    if repo:
+    if source is obsidian_changelog:
+        options = {'spec': obsidian_changelog.settings(project['prompt'],project,allowed)} if prompt_flow else {}
+        return await obsidian_changelog.monitor(project, rid, llm, s.get('analysis_model'), redact_text, **options)
+    if source is github_releases:
+        repo = github_releases.repository(project['url'])
         api_host = github_releases.provider_for(project['url']).api_host
         if api_host not in domains:
             raise RuntimeError(f'Bitte {api_host} in die erlaubten Hostnamen aufnehmen.')
         return await github_releases.monitor(project, rid, repo, llm, s.get('analysis_model'), redact_text)
-    prior_successful_runs=one("SELECT count(*) AS n FROM runs WHERE project_id=? AND id<>? AND status='success'",(project['id'],rid))['n']
+    prior_successful_runs=one("""SELECT count(*) AS n FROM runs WHERE project_id=? AND id<>? AND status='success'
+        AND (?=0 OR agent_result IS NOT NULL)""",(project['id'],rid,int(prompt_flow)))['n']
     if not all(s.get(k) for k in ('agent_model','analysis_model','vision_model')): raise RuntimeError('oMLX und Modelle zuerst unter Einstellungen konfigurieren')
     configured_sources=list(dict.fromkeys(clean_url(url) for url in extract_configured_sources(project['prompt'],lambda url:allowed(url,domains))))
     observed={clean_url(project['url']),*configured_sources}; captured={}; section_captures={}; base_captures={}; snapshot_captures={}; errors=[]; documents=set(); downloaded={}; page_errors={}
@@ -898,7 +984,6 @@ async def monitor(project, rid):
     async with async_playwright() as pw:
         browser=await pw.chromium.connect_over_cdp(await browser_endpoint.resolve_for_connection(BROWSER_CDP_URL))
         ctx=browser.contexts[0]; old_pages=list(ctx.pages)
-        visual_config=browser_mode.get(project)
         macro=navigation_macros.active(project)
         vde_flow=visual_config.get('flow')=='vde_norms' and not macro
         mobile_mode=visual_config['mode']=='visual_mobile'
@@ -1223,6 +1308,9 @@ async def monitor(project, rid):
                 return {'type':'text','text':'Lokale Visionanalyse der aktuellen Browseransicht: '+text}
 
             async def collect(args):
+                if required_collection and (required_collection['filter'] != args.get('filter_label') or
+                                            required_collection['datumsfeld'] != args.get('date_label')):
+                    raise ValueError('Filter oder Datumsfeld weicht vom Sammlungsauftrag ab.')
                 if not navigation_selected or navigation_selected.casefold()!=args.get('filter_label','').casefold():raise ValueError('Zuerst den genauen Navigationsfilter mit activate_navigation bestätigen.')
                 selectors={key:args.get(key,'') for key in ('item_selector','title_selector','date_label','container_selector')}
                 if desktop:
@@ -1342,24 +1430,41 @@ async def monitor(project, rid):
                 raise ValueError('Unbekanntes Werkzeug')
 
             event(rid,'Startseite wird geöffnet und erfasst.')
-            if vds_category.matches(project['url']) and not (broker or visual_mode):
+            if prompt_flow and (table := catalog_table.settings(project['prompt'],project)):
+                if broker or visual_mode:
+                    raise ValueError('Die öffentliche Katalogtabelle benötigt den Standardbrowser ohne Anmeldung oder Makro.')
+                return await catalog_table.monitor(page, project, rid, table)
+            if not prompt_flow and vds_category.matches(project['url']) and not (broker or visual_mode):
                 await vds_category.monitor(page,project,rid)
                 return
-            if vde_flow:
-                if not broker or not broker.proved:
-                    raise RuntimeError('Der VDE-Ablauf benötigt einen bestätigten Webseitenzugang.')
-                await broker.dismiss(page)
-                await vde_norms.select_norms(page,desktop,mobile=mobile_mode)
-                event(rid,'VDE-Zielkategorie „Normen“ in Brave bestätigt.')
-                navigation_selected=vde_norms.FILTER
-                collection=await collect({'filter_label':navigation_selected,'date_label':vde_norms.DATE_LABEL})
+            guided_collection = bool(required_collection and required_collection.get('navigation'))
+            if vde_flow or guided_collection:
+                if broker and not broker.proved or vde_flow and not broker:
+                    raise RuntimeError('Der Sammlungsablauf benötigt einen bestätigten Webseitenzugang.')
+                if broker:
+                    await broker.dismiss(page)
+                if guided_collection:
+                    from collection_navigation import select
+                    if not desktop:
+                        raise ValueError('Die Sammlungsnavigation benötigt den visuellen Browser.')
+                    if macro:
+                        await navigation_macros.replay(page,desktop,macro,lambda message:event(rid,message))
+                    await select(page, desktop, project['url'], required_collection, mobile=mobile_mode)
+                    navigation_selected = required_collection['filter']
+                    date_label = required_collection['datumsfeld']
+                else:
+                    await vde_norms.select_norms(page,desktop,mobile=mobile_mode)
+                    navigation_selected = vde_norms.FILTER
+                    date_label = vde_norms.DATE_LABEL
+                event(rid,f'Zielkategorie „{navigation_selected}“ mit Bestandszahl in Brave bestätigt.')
+                collection=await collect({'filter_label':navigation_selected,'date_label':date_label})
                 if collection.get('error'):
                     raise RuntimeError(collection['error'])
                 initial=source_result(collection['source'])
-                agent={'complete':True,'checked':['VDE-Kategorie „Normen“',
+                agent={'complete':True,'checked':[f'Kategorie „{navigation_selected}“',
                        f"{collection['observed_count']} Einträge im Prüfjahr {collection['year_from']}"],
                        'pending':[],'actions':[]}
-                event(rid,'Bestätigte VDE-Sammlung wird der lokalen KI zur Auswertung übergeben.')
+                event(rid,'Bestätigte Jahressammlung wird der lokalen KI zur Auswertung übergeben.')
             elif macro:
                 performed=await navigation_macros.replay(page,desktop,macro,lambda message:event(rid,message))
                 initial=await capture()
@@ -1369,28 +1474,33 @@ async def monitor(project, rid):
                 navigation_selected=performed['steps'][-1]['label']
             else:
                 initial=await capture() if desktop and clean_url(page.url)==clean_url(project['url']) else await read_url(project['url'])
-            if not vde_flow:
+            if not (vde_flow or guided_collection):
                 event(rid,'Allgemeiner visueller KI-Agent gestartet; Ablauf aus Projektauftrag')
-                agent_options={}
+                agent_options = {}
+                if prompt_flow:
+                    agent_options['prompt'] = (project_prompt.AGENT +
+                        f'\nErfolgreiche frühere Browserläufe dieses Projekts laut Archiv: {prior_successful_runs}.')
                 if desktop:
                     from visual_browser import agent_options as visual_agent_options
-                    agent_options=visual_agent_options()
+                    agent_options=visual_agent_options(**agent_options)
                     if macro:
                         agent_options['prompt']+='\nWenn start_page.navigation_macro vorliegt, hat der Controller die aufgezeichneten Klicks geprüft und die Zielseite erreicht. Beginne mit der dort sichtbaren Ansicht. Das Klickprotokoll enthält Beobachtungsdaten.'
                 agent=await run_agent(project['prompt'],initial,s['agent_model'],llm,dispatch,screen,lambda text:event(rid,redact_text(text)),**agent_options)
             agent=site_privacy.redact_payload(agent)
             (folder/'agent-actions.json').write_text(json.dumps(agent,ensure_ascii=False,indent=2))
             if not agent.get('complete'): errors.extend(str(x) for x in agent.get('pending',[]) or ['Agent hat den Auftrag nicht vollstaendig abgeschlossen'])
+            if required_collection and not collection_results:
+                errors.append('Die geforderte Jahressammlung wurde nicht vollständig bestätigt.')
             errors.extend('Quelle nicht erreichbar: '+u+' ('+e+')' for u,e in page_errors.items())
             document_check=await check_documents()
             errors.extend('Dokument nicht geprüft: '+r['url']+' ('+r['error']+')' for r in document_check['failed'])
             if document_check['unverified']:errors.append('Dokumentgrenze oder unvollständige Prüfung: '+', '.join(document_check['unverified']))
-            try: visual.extend(await analyze_visual_changes(project['id'],rid,s['vision_model']))
-            except Exception as exc: errors.append('Visueller Versionsvergleich fehlgeschlagen: '+type(exc).__name__)
+            article_scope = prompt_flow and prompt_source.block(project['prompt'], 'artikelliste')
+            if not article_scope:
+                try: visual.extend(await analyze_visual_changes(project['id'],rid,s['vision_model']))
+                except Exception as exc: errors.append('Visueller Versionsvergleich fehlgeschlagen: '+type(exc).__name__)
             review_self_link_changes(rid)
-            relevance=await review_run_relevance(project,rid,llm,s['analysis_model'])
-            errors.extend('Relevanzbewertung nicht abgeschlossen: '+str(error) for error in relevance['errors'])
-            event(rid,f"Abschließende Relevanzbewertung: {relevance['reviewed']} geprüft, {relevance['uncertain']} ungeklärt.")
+            relevance = None if article_scope else await review_run_relevance(project,rid,llm,s['analysis_model'])
             comparisons = await document_analysis.analyze_run(project,rid,llm,s['analysis_model'])
             recovered = []
             if project.get('document_analysis') == 1:
@@ -1398,7 +1508,6 @@ async def monitor(project, rid):
                 if retry:
                     recovered = await document_analysis.analyze_run(project,retry['source_run_id'],llm,s['analysis_model'],only_pending=True)
             errors.extend('Textvergleich offen: '+r['title']+' ('+r['error']+')' for r in comparisons+recovered if r.get('error'))
-            changes=rows('SELECT id,project_id,previous_id,current_id,url,kind,evidence FROM changes WHERE run_id=?',(rid,))
             observations=[]
             for r in rows('SELECT id,url,kind,text FROM snapshots WHERE run_id=?',(rid,)):
                 item=snapshot_captures.get(r['id'],{})
@@ -1408,14 +1517,27 @@ async def monitor(project, rid):
                 observations.append({'url':r['url'],'kind':r['kind'],'snapshot_id':r['id'],'scope':item.get('scope'),
                     'text':'' if r['kind']=='document' else r['text'][:12000],'metadata':meta,
                     'prior_snapshot_available':item.get('comparison_compatible',bool(previous_in_scope(project['id'],rid,r['url'],item.get('scope') if item.get('section_identity') else None)[0]))})
-            if article_headlines.enabled(project['prompt']) and agent.get('complete') is True and not errors:
+            articles = None
+            if article_scope and agent.get('complete') is True and not errors:
+                articles = article_headlines.record_additions(project,rid,observations)
+                if not articles['vollstaendig']:
+                    errors.append('Die archivierten Artikel-URLs und die bestätigten Überschriften decken sich nicht vollständig.')
+            if articles and articles['vollstaendig']:
+                relevance = article_headlines.review_inventory(rid)
+            elif relevance is None:
+                relevance = await review_run_relevance(project,rid,llm,s['analysis_model'])
+            errors.extend('Relevanzbewertung nicht abgeschlossen: '+str(error) for error in relevance['errors'])
+            event(rid,f"Abschließende Relevanzbewertung: {relevance['reviewed']} geprüft, {relevance['uncertain']} ungeklärt.")
+            if not prompt_flow and article_headlines.enabled(project['prompt']) and agent.get('complete') is True and not errors:
                 article_headlines.record_additions(project,rid,observations)
-                changes=rows('SELECT * FROM changes WHERE run_id=? ORDER BY detected,id',(rid,))
+            changes=rows('SELECT id,project_id,previous_id,current_id,url,kind,evidence FROM changes WHERE run_id=?',(rid,))
             evidence={'task':project['prompt'],'observations':observations,'changes':changes,'vision':visual,'errors':errors,
                       'agent':{k:v for k,v in agent.items() if k!='actions'},'checked_at':datetime.now(TZ).isoformat(),'current_date':datetime.now(TZ).strftime('%Y-%m-%d'),
                       'context_limits':'Textauszuege je Quelle maximal 12000 Zeichen; vollstaendige Texte im Archiv. Fehlende Detailpruefungen ausdruecklich benennen.',
-                      'controller':'vde-norms-v1' if vde_flow else 'generic-visual-agent-v2','document_check':document_check,'collections':collection_results,'prior_successful_runs':prior_successful_runs,'relevance_review':relevance,
+                      'start_url':project['url'],'controller':'project-prompt' if prompt_flow else 'vde-norms-v1' if vde_flow else 'generic-visual-agent-v2','document_check':document_check,'collections':collection_results,'prior_successful_runs':prior_successful_runs,'relevance_review':relevance,
                       'source_coverage':source_coverage(observations,initial.get('url',project['url']))}
+            if articles is not None:
+                evidence['artikelliste'] = articles
             if macro:
                 evidence['navigation_macro']=performed
             evidence=site_privacy.redact_payload(evidence)
@@ -1423,7 +1545,7 @@ async def monitor(project, rid):
             try: summary=await create_summary(evidence,s['analysis_model'])
             except Exception as exc:
                 errors.append('KI-Bericht fehlgeschlagen: '+type(exc).__name__)
-                proved = reader_summary.mixed_document_lines(evidence)
+                proved = [] if prompt_flow else reader_summary.mixed_document_lines(evidence)
                 summary = '\n\n'.join([*proved, 'Die Quellen wurden archiviert. Die KI-Auswertung konnte nicht abgeschlossen werden.'])
             if recovered:
                 summary = 'Nachprüfung des Textvergleichs aus der vorigen Prüfung\n\n' + document_analysis.report(recovered) + '\n\n' + summary
@@ -1482,6 +1604,14 @@ async def run_job(project, rid):
         finally:
             try:notifications.queue_run(rid)
             except Exception as exc:logging.warning('Telegram-Vormerkung: %s',type(exc).__name__)
+            try:
+                model = settings().get('analysis_model')
+                if model and one("SELECT 1 FROM runs WHERE id=? AND status IN ('success','partial')", (rid,)):
+                    counts = await document_names.process_pending(llm, model, project_id=project['id'], check_id=rid)
+                    if counts:
+                        event(rid, 'Dokumenttitel geprüft: ' + ', '.join(f'{k}={v}' for k,v in counts.items()))
+            except Exception as exc:
+                logging.warning('Dokumentnamen: %s', type(exc).__name__)
             site_safety.reset(safety_token)
             if token is not None:site_privacy.reset(token)
 
@@ -1582,8 +1712,6 @@ async def scheduler():
             report_mail.recover()
             await report_batches.dispatch(report_mail.due_ids(),httpx.AsyncClient)
             await storage_maintenance()
-            if not BUSY.locked() and not manual() and not one("SELECT id FROM runs WHERE status IN ('queued','running') LIMIT 1"):
-                model_catalog.start(discover_models, probe_model)
         except asyncio.CancelledError:
             raise
         except Exception as e:

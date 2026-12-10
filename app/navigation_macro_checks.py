@@ -7,10 +7,12 @@ from pathlib import Path
 import tempfile
 import threading
 import unittest
+from unittest.mock import AsyncMock, patch
 from urllib.parse import urlsplit
 
 import httpx
 from bs4 import BeautifulSoup
+from fastapi.testclient import TestClient
 
 import browser_mode
 import engine
@@ -47,6 +49,33 @@ class NavigationMacroChecks(unittest.TestCase):
 
     def test_legacy_project_has_no_macro(self):
         self.assertIsNone(macros.active(self.project))
+
+    def test_record_button_and_start_follow_saved_workflow(self):
+        examples = (('release', 'https://github.com/example/sample/releases'),
+                    ('forge', 'https://codeberg.org/example/sample/releases'),
+                    ('dke', engine.dke_standards.SOURCE), ('notes', engine.obsidian_changelog.URL),
+                    ('ordinary', 'https://example.org/catalogue'))
+        # Skip application lifespan: the fixture needs neither a scheduler nor a live recorder.
+        client = TestClient(web.app, follow_redirects=False)
+        self.addCleanup(client.close)
+        with patch.object(web.macro_recorder, 'start', new_callable=AsyncMock) as start:
+            for pid, url in examples:
+                project = add_project(pid, url)
+                path = '/projects/' + pid + '/macros'
+                for flow in ('', 'prompt'):
+                    with self.subTest(pid=pid, flow=flow):
+                        browser_mode.save(project, {'mode':'standard', 'entry_url':'', 'flow':flow})
+                        response = client.get(path)
+                        self.assertEqual(response.status_code, 200)
+                        expected = flow == 'prompt' or pid == 'ordinary'
+                        button = BeautifulSoup(response.content, 'html.parser').select_one('button[value=start]')
+                        self.assertIsNotNone(button)
+                        self.assertEqual(not button.has_attr('disabled'),expected)
+                        start.reset_mock()
+                        response = client.post(path, data={'action':'start', 'csrf':client.cookies['kiwm_csrf']},
+                                               headers={'Origin':'http://testserver'})
+                        self.assertEqual(response.status_code, 303 if expected else 200)
+                        self.assertEqual(start.await_count, int(expected))
 
     def test_blocks_other_origins_queries_and_form_actions(self):
         start = self.project['url']

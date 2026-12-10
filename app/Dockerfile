@@ -1,9 +1,9 @@
 FROM python:3.12-slim-bookworm
-RUN apt-get update && apt-get install -y --no-install-recommends libcairo2 fonts-dejavu-core && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends libatomic1 libcairo2 fonts-dejavu-core && rm -rf /var/lib/apt/lists/*
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1
-ENV HOME=/tmp ANONYMIZED_TELEMETRY=false DO_NOT_TRACK=1 BROWSER_USE_LOGGING_LEVEL=error
+ENV HOME=/tmp ANONYMIZED_TELEMETRY=false DO_NOT_TRACK=1
 COPY app/requirements.lock /tmp/requirements.lock
-RUN pip install -r /tmp/requirements.lock && pip check && pip freeze > /requirements.lock
+RUN pip install --timeout 120 --retries 6 -r /tmp/requirements.lock && pip check && pip freeze > /requirements.lock
 WORKDIR /app
 COPY app/ /app/
 COPY scripts/backup_archive.py /app/backup_archive.py

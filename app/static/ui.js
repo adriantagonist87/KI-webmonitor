@@ -321,15 +321,70 @@
       updateSchedule();
     });
 
-    document.querySelectorAll('[data-access-provider]').forEach(provider => {
-      const form = provider.closest('form');
-      const syncAccess = () => form?.querySelectorAll('[data-access-fields]').forEach(fields => {
-        const active = fields.dataset.accessFields === provider.value;
-        fields.hidden = !active; fields.disabled = !active;
+    const scheduleForm = document.getElementById('global-schedule-form');
+    const scheduleDialog = document.getElementById('schedule-review-dialog');
+    if (scheduleForm && scheduleDialog?.showModal) {
+      const {apply_all: applyAll, schedule_review: confirmation} = scheduleForm.elements;
+      const impact = scheduleDialog.querySelector('[data-schedule-impact]');
+      const overwrite = scheduleDialog.querySelector('[value=overwrite]');
+      const decision = scheduleForm.querySelector('[data-schedule-decision]');
+      let pending, previewToken, saveAfterReview;
+
+      const review = async submit => {
+        if (scheduleDialog.open) return;
+        confirmation.value = '';
+        previewToken = '';
+        saveAfterReview = submit;
+        decision.textContent = '';
+        overwrite.disabled = true;
+        scheduleDialog.returnValue = 'cancel';
+        scheduleDialog.querySelector('[data-schedule-save-hint]').textContent = submit
+          ? 'Mit Ihrer Auswahl speichern Sie den Zeitplan.' : 'Ihre Auswahl wird mit „Zeitplan speichern“ übernommen.';
+        impact.textContent = 'Projektzeiten werden geladen …';
+        scheduleDialog.showModal();
+        const request = new AbortController();
+        pending = request;
+        try {
+          const response = await fetch('/settings/schedule/preview', {
+            method: 'POST', body: new URLSearchParams(new FormData(scheduleForm)), signal: request.signal, redirect: 'error', cache: 'no-store'
+          });
+          const token = response.headers.get('X-Schedule-Review');
+          if (!response.ok || !token) throw new Error();
+          const html = await response.text();
+          if (request.signal.aborted) return;
+          impact.innerHTML = html;
+          previewToken = token;
+          overwrite.disabled = false;
+        } catch {
+          if (!request.signal.aborted) impact.textContent = 'Die Projektzeiten konnten nicht geladen werden. Brechen Sie ab und öffnen Sie die Vorschau erneut.';
+        }
+      };
+
+      applyAll.addEventListener('change', () => {
+        confirmation.value = '';
+        decision.textContent = '';
+        if (applyAll.checked) review(false);
       });
-      provider.addEventListener('change', syncAccess);
-      syncAccess();
-    });
+      scheduleForm.querySelector('[data-schedule-editor]').addEventListener('input', () => {
+        confirmation.value = '';
+        decision.textContent = '';
+      });
+      scheduleForm.addEventListener('submit', event => {
+        if (applyAll.checked && !confirmation.value) {
+          event.preventDefault();
+          review(true);
+        }
+      });
+      scheduleDialog.addEventListener('close', () => {
+        pending?.abort();
+        const choice = scheduleDialog.returnValue;
+        applyAll.checked = choice === 'overwrite' && Boolean(previewToken);
+        confirmation.value = applyAll.checked ? previewToken : '';
+        if (choice === 'keep') decision.textContent = 'Individuelle Projektzeiten werden beibehalten.';
+        if (applyAll.checked) decision.textContent = 'Die angezeigten Projektzeiten werden beim Speichern überschrieben.';
+        if (saveAfterReview && (choice === 'keep' || applyAll.checked)) scheduleForm.requestSubmit();
+      });
+    }
 
     document.querySelectorAll('[data-tag-dropdown]').forEach(dropdown => {
       const summary = dropdown.querySelector('summary');

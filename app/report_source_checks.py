@@ -34,6 +34,51 @@ def response(text):
 
 
 class ReportSourceTests(unittest.TestCase):
+    def test_follow_up_with_change_does_not_inherit_agents_baseline_claim(self):
+        data = evidence()
+        data.update(controller='project-prompt', prior_successful_runs=1,
+                    agent={'complete': True, 'pending': [], 'findings': 'Erster Besuch; nur Ausgangsstand.'},
+                    changes=[{'kind': 'Inhalt geändert', 'url': SOURCE,
+                              'evidence': {'text_diff': '-10\n+12', 'ai_assessment': {'relevance': 'relevant'}}}])
+        messages = engine.project_prompt.report_messages(data, engine.summary_evidence(data))
+        self.assertIn('Vorher-Nachher-Vergleich belegt Unterschiede', messages[0]['content'])
+        self.assertNotIn('Erster Besuch', messages[1]['content'])
+
+    def test_project_prompt_uses_owner_format_and_preserves_partial_coverage(self):
+        data = evidence()
+        data.update(controller='project-prompt', checked_at='2025-03-14T09:00:00+01:00',
+                    task='Kurzmeldung bei vollständigem unverändertem Bestand: Alles aktuell.',
+                    errors=['Quelle nicht erreichbar'])
+        answer = 'Der Vergleich ist offen.'
+        with patch.object(engine, 'llm', new=AsyncMock(return_value=response(answer))) as model:
+            result = asyncio.run(engine.create_summary(data, 'local-test'))
+        self.assertIn('teilweise', result)
+        self.assertIn(answer, result)
+        messages = model.await_args.args[0]
+        self.assertEqual([msg['role'] for msg in messages], ['system', 'user'])
+        payload = json.loads(messages[1]['content'])
+        self.assertEqual(payload['projektauftrag'], data['task'])
+        self.assertEqual(payload['belege']['checked_at'], data['checked_at'])
+        self.assertNotIn('task', payload['belege'])
+
+    def test_replay_reads_observations_without_previous_answer(self):
+        import replay_prompt_report
+        rid = 'a' * 32
+        with tempfile.TemporaryDirectory() as directory, patch.object(store, 'DATA', Path(directory)):
+            path = store.DATA / 'artifacts' / rid / 'evidence.json'
+            path.parent.mkdir(parents=True)
+            saved = dict(evidence(), summary='Alte Antwort', agent={'complete': False, 'pending': ['PDF fehlt'],
+                                                                    'findings': 'Alter Befund'})
+            original = json.dumps(saved)
+            path.write_text(original)
+            replay = replay_prompt_report.load_evidence(rid, 'Neuer Auftrag')
+            self.assertEqual(replay['agent'], {'complete': False, 'pending': ['PDF fehlt']})
+            self.assertEqual(replay['task'], 'Neuer Auftrag')
+            self.assertNotIn('summary', replay)
+            self.assertEqual(path.read_text(), original)
+            with self.assertRaises(ValueError):
+                replay_prompt_report.load_evidence('../' + rid, None)
+
     def test_01_observed_page_article_and_document_urls_are_allowed(self):
         report='[Source]('+SOURCE+')\n\n### [Different visible title]('+ARTICLE+')\n\n[PDF]('+DOCUMENT+')'
         self.assertEqual(unknown_report_links(report,evidence()),[])
@@ -70,6 +115,7 @@ class ReportSourceTests(unittest.TestCase):
             self.assertEqual(asyncio.run(engine.create_summary(data,'local-test')),valid)
             self.assertEqual(model.await_count,2)
             messages=model.call_args_list[1].args[0]
+            self.assertEqual([msg['role'] for msg in messages], ['system', 'user', 'assistant', 'user'])
             self.assertIn('exakten URL-Zeichenfolgen',messages[-1]['content'])
             self.assertIn('title-derived-guess',messages[-1]['content'])
             first_payload=json.loads(messages[1]['content'])

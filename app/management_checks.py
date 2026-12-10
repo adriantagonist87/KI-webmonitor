@@ -168,11 +168,23 @@ class ManagementTests(unittest.TestCase):
         self.assertEqual(self.private_bytes(), private)
 
     def test_11_apply_all_uses_one_global_time_without_activating_projects(self):
-        self.project('active', enabled=1)
-        self.project('paused', enabled=0)
+        self.project('monthly', cron='45 8 5 * *')
+        self.project('paused', enabled=0, cron='12 9 * * 1,3')
+        self.project('already-global', global_time=1)
         private = self.private_bytes()
         before = {p['id']: dict(p) for p in store.rows('SELECT * FROM projects')}
-        self.assertEqual(self.post('/settings/schedule', schedule_mode='interval', schedule_interval='5', apply_all='on').status_code, 303)
+        fields = dict(schedule_mode='interval', schedule_interval='5', apply_all='on')
+        preview = self.post('/settings/schedule/preview', **fields)
+        self.assertEqual(preview.status_code, 200)
+        for label in ('MONTHLY', 'Monatlich am 5., 08:45 Uhr', 'PAUSED', 'pausiert', '12 9 * * 1,3', 'Alle 5 Stunden'):
+            self.assertIn(label, preview.text)
+        self.assertNotIn('ALREADY-GLOBAL', preview.text)
+        self.assertEqual(self.post('/settings/schedule', **fields).status_code, 200)
+        self.assertEqual(scheduling.global_schedule(), scheduling.DEFAULT)
+        self.assertEqual({p['id']: p for p in store.rows('SELECT * FROM projects')}, before)
+        token = preview.headers['X-Schedule-Review']
+        self.assertEqual(self.post('/settings/schedule', **{**fields, 'schedule_interval':'7'}, schedule_review=token).status_code, 200)
+        self.assertEqual(self.post('/settings/schedule', **fields, schedule_review=token).status_code, 303)
         current = store.rows('SELECT * FROM projects')
         self.assertEqual(len({p['next_due'] for p in current}), 1)
         for p in current:
@@ -181,6 +193,24 @@ class ManagementTests(unittest.TestCase):
                 self.assertEqual(p[field], before[p['id']][field])
         self.assertEqual(scheduling.global_schedule()['interval'], 5)
         self.assertEqual(self.private_bytes(), private)
+
+    def test_schedule_review_detects_an_individual_plan_added_or_edited_after_preview(self):
+        fields = dict(schedule_mode='weekly', schedule_weekday='4', schedule_time='08:45')
+        def preview():
+            return self.post('/settings/schedule/preview', **fields)
+        empty = preview()
+        self.assertIn('Kein Projekt', empty.text)
+        self.project('new-project', cron='45 8 * * 5')
+        same_time = preview()
+        self.assertIn('bereits dieselbe Prüfzeit', same_time.text)
+        store.execute("UPDATE projects SET cron='45 8 5 * *' WHERE id='new-project'")
+        for token in (empty.headers['X-Schedule-Review'], same_time.headers['X-Schedule-Review']):
+            self.assertEqual(self.post('/settings/schedule', **fields, apply_all='on', schedule_review=token).status_code, 200)
+            self.assertEqual(scheduling.global_schedule(), scheduling.DEFAULT)
+            self.assertEqual(store.one('SELECT use_global_schedule FROM projects')['use_global_schedule'], 0)
+        self.assertEqual(self.post('/settings/schedule', **fields).status_code, 303)
+        self.assertEqual(store.one('SELECT cron,next_due FROM projects'), {
+            'cron':'45 8 5 * *', 'next_due':'2099-01-01T00:00:00+00:00'})
 
     def test_12_global_route_rejects_bad_fields_csrf_and_foreign_origin(self):
         self.project('unchanged', global_time=1)
@@ -263,16 +293,17 @@ class ManagementTests(unittest.TestCase):
             self.assertEqual(store.one("SELECT document_analysis FROM projects WHERE id='bim'")['document_analysis'],expected)
             self.assertEqual(store.one("SELECT document_analysis FROM projects WHERE id='other'")['document_analysis'],0)
 
-    def test_dke_name_filter_is_project_specific_and_survives_rename(self):
+    def test_new_projects_use_prompt_regardless_of_name_and_keep_imported_legacy_filters(self):
         source = {'url': engine.dke_standards.SOURCE, 'domains': 'www.dke.de'}
-        for pid, name, expected in [('dke', 'DKE - VDE Arbeitsergebnisse', 1), ('all', 'Alle DKE-Normen', 0)]:
+        for pid, name in [('dke', 'DKE - VDE Arbeitsergebnisse'), ('all', 'Alle DKE-Normen')]:
             response = self.post('/projects/save', **self.form(pid, name=name, **source))
-            self.assertEqual(response.status_code, 303)
-            self.assertEqual(store.one('SELECT dke_vde_only FROM projects WHERE id=?', (pid,))['dke_vde_only'], expected)
-        for fields, expected in [({}, 1), ({'dke_vde_only': '0'}, 0), ({'dke_vde_only': '1'}, 1)]:
-            response = self.post('/projects/save', **self.form('dke', name='Mein Projekt', **source, **fields))
-            self.assertEqual(response.status_code, 303)
-            self.assertEqual(store.one("SELECT dke_vde_only FROM projects WHERE id='dke'")['dke_vde_only'], expected)
+            self.assertEqual(response.status_code,303)
+            self.assertEqual(store.one('SELECT dke_vde_only FROM projects WHERE id=?',(pid,))['dke_vde_only'],0)
+            self.assertNotIn('id="dke-vde-only"',self.client.get('/projects/'+pid+'/edit').text)
+        for fields, expected in [({'dke_vde_only':'1'},1), ({},1), ({'dke_vde_only':'0'},0)]:
+            response = self.post('/projects/save', **self.form('dke',name='Mein Projekt',browser_flow='',**source,**fields))
+            self.assertEqual(response.status_code,303)
+            self.assertEqual(store.one("SELECT dke_vde_only FROM projects WHERE id='dke'")['dke_vde_only'],expected)
 
     def test_18_project_delete_requires_confirmation_and_blocks_active_target(self):
         self.project('alpha')

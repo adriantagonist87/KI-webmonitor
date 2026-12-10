@@ -1,5 +1,6 @@
 FROM debian:bookworm-slim
-RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates && curl -fsSLo /usr/share/keyrings/brave-browser-archive-keyring.gpg https://brave-browser-apt-release.s3.brave.com/brave-browser-archive-keyring.gpg && curl -fsSLo /etc/apt/sources.list.d/brave-browser-release.sources https://brave-browser-apt-release.s3.brave.com/brave-browser.sources && apt-get update && apt-get install -y --no-install-recommends brave-browser xvfb openbox x11vnc novnc websockify socat fonts-liberation fonts-noto-color-emoji python3 && rm -rf /var/lib/apt/lists/* && useradd -u 1000 -m monitor
+ARG BRAVE_VERSION=1.100.62
+RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates && curl -fsSLo /usr/share/keyrings/brave-browser-archive-keyring.gpg https://brave-browser-apt-release.s3.brave.com/brave-browser-archive-keyring.gpg && curl -fsSLo /etc/apt/sources.list.d/brave-browser-release.sources https://brave-browser-apt-release.s3.brave.com/brave-browser.sources && apt-get update && apt-get install -y --no-install-recommends "brave-browser=${BRAVE_VERSION}" xvfb openbox x11vnc novnc websockify socat fonts-liberation fonts-noto-color-emoji python3 && rm -rf /var/lib/apt/lists/* && useradd -u 1000 -m monitor
 RUN apt-get update && apt-get install -y --no-install-recommends python3-websocket && rm -rf /var/lib/apt/lists/*
 # Public image assets must remain readable after a checkout with umask 077.
 COPY --chmod=0644 policies.json /etc/brave/policies/managed/monitor.json

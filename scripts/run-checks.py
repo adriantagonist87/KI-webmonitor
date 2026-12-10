@@ -28,6 +28,7 @@ from urllib.parse import urlsplit
 
 # Baseline: work/retry-task-state.json regression.suite_counts, 387 tests.
 SUITES = {
+    'prompt_source_checks': 6,
     'admin_auth_checks': 25,
     'lan_access_checks': 11,
     'public_access_checks': 9,
@@ -44,7 +45,7 @@ SUITES = {
     'vde_norms_checks': 7,
     'configured_sources_checks': 9, 'document_metadata_checks': 25, 'document_analysis_checks': 5,
     # Current runtime checks replace the removed OCR/transcription suites.
-    'configuration_checks': 15, 'configuration_ui_checks': 9, 'document_hash_checks': 18, 'document_types_checks': 8, 'document_checkpoint_checks': 5, 'selftest': 22, 'boundary_checks': 3, 'enhancement_checks': 24,
+    'configuration_checks': 15, 'configuration_ui_checks': 10, 'document_hash_checks': 18, 'document_types_checks': 8, 'document_checkpoint_checks': 5, 'selftest': 22, 'boundary_checks': 3, 'enhancement_checks': 24,
     'portal_monitor_checks': 1, 'retry_jobs_checks': 30,
     'retry_transfer_checks': 13, 'section_capture_checks': 16,
     'visible_content_checks': 8, 'disclosure_actions_checks': 27,
@@ -60,7 +61,7 @@ SUITES = {
     'vds_category_checks': 2,
     'report_schedule_checks': 7,
     'distribution_checks': 36,
-    'document_names_checks': 12,
+    'document_names_checks': 17,
     'github_releases_checks': 16,
     'obsidian_changelog_checks': 3,
     'dke_standards_checks': 10,
@@ -69,6 +70,7 @@ SUITES = {
 # Four older integration classes do not have their own skip guard and otherwise
 # fall back to the old browser IP/alias. Never import-and-run them blindly.
 BROWSER_CLASSES = {
+    'site_privacy_checks': ('RealBraveExposureTests',),
     'file_icons_motion_checks': ('FileIconsMotionBrowser',),
     'dashboard_control_checks': ('DashboardBrowser',),
     'site_safety_browser_checks': ('SafetyBrowser',),

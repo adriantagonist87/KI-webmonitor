@@ -69,8 +69,72 @@ class DocumentNames(IsolatedAsyncioTestCase):
     async def test_04_invented_title_and_invalid_indices_are_rejected(self):
         self.ai.return_value = {'choices': [{'message': {'content': '{"title":"Fassung ab 2026"}'}}]}
         await self.process()
-        self.assertEqual(names.saved(self.doc)['source'], 'model_pending')
+        self.assertEqual(names.saved(self.doc)['source'], 'model_format')
         self.assertEqual(files.list_files()['files'][0]['document_name'], '—')
+        self.assertFalse(await self.process())
+        self.ai.assert_awaited_once()
+
+    def test_long_heading_with_column_gaps_and_correction_date(self):
+        lines = names._lines('Ausgabe 3     Veröffentlichung der\n20. Mai 2025     Muster-Verwaltungsvorschrift\nTechnische Baubestimmungen\n2025/1\n(MVV TB 2025/1)\nmit Druckfehlerberichtigungen\nvom 29. Juli 2025 und 22. Oktober 2025')
+        title = names._selected_title(lines, {'lines':['2',4,5,6,7,8,9]})
+        self.assertTrue(title.startswith('Veröffentlichung der Muster-Verwaltungsvorschrift'))
+        self.assertTrue(title.endswith('mit Druckfehlerberichtigungen vom 29. Juli 2025 und 22. Oktober 2025'))
+        self.assertNotIn('Mai',title)
+        self.assertEqual(names._selected_title(lines, {'title':'Technische Baubestimmungen'}),'Technische Baubestimmungen')
+        for invalid in ([2,99],[2,2],[4,2],[True],[1.5]):
+            with self.assertRaises(ValueError):
+                names._selected_title(lines, {'lines':invalid})
+
+    async def test_numbered_circular_needs_no_model(self):
+        self.reader.return_value = {'status':'text','text':'Informationen zur Mittelspannung\nHerausgeber\nNetzanschluss\nNummer 02 vom Oktober 2009'}
+        await self.process()
+        self.assertEqual(names.saved(self.doc)['text'],'Informationen zur Mittelspannung · Nummer 02 vom Oktober 2009')
+        self.ai.assert_not_awaited()
+
+    async def test_link_name_requires_the_checked_capture_url_and_hash(self):
+        self.reader.return_value = {'status': 'no_text'}
+        hashes = {'id': self.doc['id'], 'sha256': self.doc['sha256']}
+        doc = {'title': 'Download: Checkliste_Beleuchtung.zip (19 KB)', 'status': 'checked',
+               'url': self.doc['url'], 'hashes': hashes}
+        folder = names._sidecar(self.doc).parent
+        folder.mkdir(parents=True, exist_ok=True)
+        for wrong in ({'hashes': dict(hashes, sha256='0'*64)}, {'url': self.doc['url'] + '?alt'},
+                      {'status': 'failed'}, {'title': 'Download'}):
+            store.save_json(folder / 'evidence.json', {'document_check': {'documents': [dict(doc, **wrong)]}})
+            await self.process()
+            self.assertEqual(names.saved(self.doc)['source'], 'no_text')
+        store.save_json(folder / 'evidence.json', {'document_check': {'documents': [doc]}})
+        await self.process()
+        row = files.list_files()['files'][0]
+        self.assertEqual((row['document_name'], row['document_name_source']),
+                         ('Checkliste Beleuchtung', 'publisher_link'))
+        self.ai.assert_not_awaited()
+
+    def test_long_legal_heading_and_split_words(self):
+        lines = ['Technische Anforderungen und Bestimmungen zur Instand-', 'setzung öffentlicher Gebäude']
+        lines += ['Teil %d über die Anforderungen an öffentliche Bauvorhaben' % i for i in range(1, 8)]
+        title = names._selected_title(lines, {'lines': list(range(1, 10))})
+        self.assertIn('Instandsetzung', title)
+        self.assertGreater(len(title), 400)
+        self.assertTrue(title.endswith(lines[-1]))
+
+    async def test_retry_budget_follows_identical_version_across_project_checks(self):
+        self.ai.side_effect=TimeoutError()
+        async def run(check_id):
+            return await names.process_pending(self.ai,'model',project_id=self.doc['project_id'],check_id=check_id)
+        other=self.fixture.add(pid='p2')
+        await run('one')
+        self.assertIsNone(names.saved(other))
+        record=names.saved(self.doc)
+        self.assertEqual(record['attempts'],1)
+        names._persist(self.doc,dict(record,retry_at='2020-01-01'))
+        repeated=self.fixture.add(raw=self.doc['raw'],url=self.doc['url'],when='2026-01-03T00:00:00+00:00')
+        await run('one')
+        self.ai.assert_awaited_once()
+        await run('two')
+        self.assertEqual(names.saved(repeated)['source'],'attempts_exhausted')
+        await run('three')
+        self.assertEqual(self.ai.await_count,2)
 
     async def test_05_model_only_sees_bounded_page_and_filename(self):
         await self.process()

@@ -1,4 +1,4 @@
-FROM nginxinc/nginx-unprivileged:1.28-alpine
+FROM nginx/nginx-unprivileged:1.30.8-alpine
 COPY --chmod=0644 nginx.conf /etc/kiwm/nginx.conf
 COPY --chmod=0644 app.conf.template /etc/kiwm/app.conf.template
 COPY --chmod=0644 lan.conf.template /etc/kiwm/lan.conf.template

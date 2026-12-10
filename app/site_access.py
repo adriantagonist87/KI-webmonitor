@@ -294,6 +294,9 @@ def save_generic(pid, enabled, config, username='', password='', clear=False):
     config=validate_public_config(project['url'],{**config,'provider':GENERIC_PROVIDER,'origin':origin_for(project['url']),'enabled':enabled and not clear})
     with _LOCK:
         vault=_read_vault();old=vault['logins'].get(pid)
+        legacy = _valid_record(old) and old['provider'] == PROVIDER and old['origin'] == config['origin']
+        if legacy:
+            old = {'provider': GENERIC_PROVIDER, 'origin': config['origin'], 'username': old['abonummer'], 'password': old['postcode']}
         old=old if _valid_record(old) and old['provider']==GENERIC_PROVIDER and old['origin']==config['origin'] else None
         removed_old=False
         if clear:
@@ -306,7 +309,7 @@ def save_generic(pid, enabled, config, username='', password='', clear=False):
             if user and code:vault['logins'][pid]={'provider':GENERIC_PROVIDER,'origin':config['origin'],'username':user,'password':code}
             elif pid in vault['logins'] and not old:vault['logins'].pop(pid);removed_old=True
         path=vault_path();before=path.read_bytes() if path.exists() else None
-        changed=bool(clear or username or password or removed_old)
+        changed=bool(clear or username or password or removed_old or legacy)
         try:
             if changed:store.save_json(path,vault)
             store.execute('INSERT INTO state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',('site_auth:'+pid,json.dumps(config)))
@@ -347,6 +350,26 @@ def secret_removal(pid):
             raise
 
 
+def editable_profile(project, config):
+    origin = origin_for(project['url']) if _supported(project) else ''
+    fields = {**GENERIC_DEFAULTS, 'provider': GENERIC_PROVIDER, 'origin': origin,
+              'enabled': False, 'login_url': origin + '/', 'submit_url': ''}
+    if config and config['provider'] == PROVIDER:
+        from site_login import ELEKTRO
+        fields.update(enabled=config['enabled'], login_url=origin + ELEKTRO.login_path,
+                      form_selector=ELEKTRO.form_selector,
+                      username_selector='input[name="login[userIdentifier]"]',
+                      password_selector='input[name="login[password]"]',
+                      submit_selector='button[type="submit"]',
+                      success_selector=', '.join(f'a[href="{path}"]' for path in ELEKTRO.logout_paths),
+                      close_selector=ELEKTRO.close_selector)
+    elif config:
+        fields.update(config)
+    if fields['submit_url'] == fields['login_url']:
+        fields['submit_url'] = ''
+    return fields
+
+
 def register(app, render, redirect):
     """Register with the existing protected app; its middleware supplies CSRF checks."""
     def selected(pid):
@@ -357,11 +380,7 @@ def register(app, render, redirect):
 
     def context(pid,project):
         config=public_config(pid)
-        origin=origin_for(project['url']) if _supported(project) else ''
-        defaults={'provider':PROVIDER if origin==ORIGIN else GENERIC_PROVIDER,'origin':origin,'enabled':False,'login_url':origin+'/','submit_url':''}
-        defaults.update(GENERIC_DEFAULTS)
-        fields={**defaults,**(config or {})}
-        if fields['provider']==GENERIC_PROVIDER and fields['submit_url']==fields['login_url']:fields['submit_url']=''
+        fields=editable_profile(project, config)
         return {'project':project,'access':status(pid),'access_config':fields}
 
     @app.get('/projects/{pid}/access')
@@ -377,7 +396,7 @@ def register(app, render, redirect):
         project = selected(pid)
         f = await request.form()
         try:
-            provider=str(f.get('provider',PROVIDER if origin_for(project['url'])==ORIGIN else GENERIC_PROVIDER))
+            provider=str(f.get('provider',PROVIDER if 'abonummer' in f or 'postcode' in f else GENERIC_PROVIDER))
             if provider==PROVIDER:
                 save(pid, f.get('enabled') == 'on', str(f.get('abonummer', '')),
                      str(f.get('postcode', '')), f.get('clear') == 'on')
@@ -386,7 +405,16 @@ def register(app, render, redirect):
                 config={'provider':GENERIC_PROVIDER,'origin':origin,'enabled':f.get('enabled')=='on',
                         'login_url':login_url,'submit_url':str(f.get('submit_url','')).strip() or login_url,
                         **{key:str(f.get(key,'')) for key in GENERIC_SELECTORS}}
-                save_generic(pid,f.get('enabled')=='on',config,str(f.get('username','')),str(f.get('password','')),f.get('clear')=='on')
+                current = public_config(pid)
+                username, password = str(f.get('username', '')), str(f.get('password', ''))
+                clear = f.get('clear') == 'on'
+                old_fields = editable_profile(project, current)
+                if (current and current['provider'] == PROVIDER
+                        and config['login_url'] == config['submit_url'] == old_fields['login_url']
+                        and all(config[key] == old_fields[key] for key in GENERIC_SELECTORS)):
+                    save(pid, config['enabled'], username, password, clear)
+                else:
+                    save_generic(pid, config['enabled'], config, username, password, clear)
             else:raise AccessError('Unbekanntes Anmeldeverfahren.')
         except AccessError as error:
             response = render(request, 'site_access', **context(pid,project),

@@ -309,5 +309,15 @@ html[data-motion=off] .notice-button{animation:none}
 }
 .run-all-dialog::backdrop{background:#0f172a88}
 .run-all-dialog .form-footer{justify-content:flex-end}
+.schedule-review{max-width:48rem}
+dialog.schedule-review{width:min(44rem,calc(100% - 2rem));max-height:90vh;overflow:auto}
+.schedule-review :is(h1,h2,h3){margin:0 0 .65rem}
+.schedule-target{padding:.75rem 1rem;background:var(--blue-tint);border-radius:.6rem;display:grid;gap:.2rem}
+.schedule-target small,.schedule-target span,.schedule-impact-list li>span:last-child{color:var(--secondary)}
+.schedule-impact-list{padding:0;list-style:none;border-block:1px solid var(--stroke);max-height:32vh;overflow:auto}
+.schedule-impact-list li{padding:.6rem .25rem;overflow-wrap:anywhere}
+.schedule-impact-list li+li{border-top:1px solid var(--stroke)}
+.schedule-impact-list li>span:last-child{display:block}
+.schedule-review .form-footer{flex-wrap:wrap;justify-content:flex-start}
 #files-zip-dialog .neutral{background:color-mix(in srgb,var(--surface) 85%,var(--secondary))}
 #files-zip-dialog [formmethod=dialog]{background:var(--red-tint);color:var(--red);border-color:var(--red-border)}

@@ -69,6 +69,19 @@ def project_schedule(project):
     except (ValueError, TypeError): pass
     return from_cron(project['cron'])
 
+
+def overwrite_preview(connection, selected):
+    rows = [dict(row) for row in connection.execute(
+        'SELECT id,name,enabled,cron,schedule_config FROM projects WHERE use_global_schedule=0 '
+        'ORDER BY name COLLATE NOCASE,id')]
+    projects = []
+    for row in rows:
+        schedule = project_schedule(row)
+        current = 'Cron · ' + row['cron'] if schedule['mode'] == 'custom' else label(schedule)
+        projects.append({'name': row['name'], 'current': current, 'paused': not row['enabled']})
+    return {'projects': projects, 'target': label(selected),
+            'token': store.digest(json.dumps([selected, rows], sort_keys=True))}
+
 def next_for(value, after=None, anchor=None):
     s = validate(value); after = after or datetime.now(timezone.utc)
     if after.tzinfo is None: raise ValueError('Zeitpunkt benötigt eine Zeitzone.')

@@ -6,7 +6,6 @@ import secrets
 import os
 import browser_mode
 import navigation_macros
-import vde_norms
 from navigation_recording import Recorder
 import shutil
 import tempfile
@@ -51,7 +50,6 @@ import report_images
 from project_urls import PROJECT_DETAIL_ROUTE, NOTIFICATION_RUN_ROUTE, detail_path
 import retention
 import document_files
-import document_names
 import configuration
 import communication_config
 import notifications
@@ -70,13 +68,12 @@ async def lifespan(app):
     init()
     task = asyncio.create_task(engine.scheduler())
     delivery = asyncio.create_task(notifications.worker())
-    names = asyncio.create_task(document_names.worker(engine.llm))
     try:
         yield
     finally:
-        for worker in (task, delivery, names):
+        for worker in (task, delivery):
             worker.cancel()
-        await asyncio.gather(task, delivery, names, return_exceptions=True)
+        await asyncio.gather(task, delivery, return_exceptions=True)
         await model_catalog.stop()
         await macro_recorder.shutdown(engine.BUSY)
 
@@ -343,6 +340,8 @@ def breadcrumb_path(page, ctx):
     if page == 'home':
         return []
     path = [('/', 'Projekte')]
+    if page == 'schedule_review':
+        return path + [('/settings#zeitplan', 'Einstellungen'), ('', 'Projektzeiten prüfen')]
     sections = {
         'files': ('/files', 'Globales Dateiverzeichnis'),
         'reports': ('/reports', 'Wochenberichte'),
@@ -406,6 +405,7 @@ def render(request, page, **ctx):
     project_context = ctx.get('project') or {}
     alias = project_context.get('name', '')
     titles = {
+        'schedule_review': 'Individuelle Projektzeiten prüfen',
         'project': alias,
         'edit': alias + ' – Bearbeiten' if project_context.get('id') else 'Neues Projekt',
         'site_access': alias + ' – Webseitenzugang' if alias else 'Webseitenzugang',
@@ -418,8 +418,6 @@ def render(request, page, **ctx):
     ctx.setdefault('global_schedule', scheduling.global_schedule())
     ctx.setdefault('global_schedule_label', scheduling.label(ctx['global_schedule']))
     ctx.setdefault('server_now', now())
-    ctx.setdefault('vde_norms_supported', vde_norms.matches(project_context.get('url')))
-    ctx.setdefault('dke_supported', engine.dke_standards.matches(project_context.get('url')))
     ctx.setdefault('browser_ui_url', lan_access.browser_url(request, LAN_URL,
                    companion_url('BROWSER_UI_URL', 'http://localhost:8766'), PUBLIC_URL))
     ctx.setdefault('mailpit_ui_url', companion_url('MAILPIT_UI_URL', 'http://localhost:8767'))
@@ -459,7 +457,7 @@ def project_form_values(form):
     previous_input = current.get('browser_input', {})
     value['browser_input'] = {'mode':str(form.get('browser_mode',previous_input.get('mode','standard'))),
                               'entry_url':str(form.get('browser_entry_url',previous_input.get('entry_url',''))),
-                              'flow':str(form.get('browser_flow',previous_input.get('flow','')))}
+                              'flow':str(form.get('browser_flow',previous_input.get('flow','' if current else 'prompt')))}
     value.update(id=pid, enabled=form.get('enabled') == 'on',
                  use_global_schedule=form.get('use_global_schedule') == 'on')
     chosen = set(form.getlist('tag_ids'))
@@ -555,7 +553,7 @@ def finding_entries(changes, finished=None):
         except (TypeError,ValueError):pass
         collection = evidence.get('collection')
         catalog_count = sum(1 for _ in email_reports.catalog_details(collection,limit=None)) if isinstance(collection,dict) else 0
-        entries.append({'id':change['id'],'publication':evidence.get('publication'),'catalog_count':catalog_count,'reason':reason,'details':details or [reason],'url':url,'href':href,
+        entries.append({'id':change['id'],'publication':evidence.get('publication'),'project_layout':evidence.get('project_layout'),'catalog_count':catalog_count,'reason':reason,'details':details or [reason],'url':url,'href':href,
                         'time':change.get('finished') or finished or change.get('detected'),
                         'run_id':change['run_id']})
     return entries
@@ -657,7 +655,13 @@ async def save_project(request: Request):
         raise HTTPException(400, 'Name, HTTP(S)-URL und Prompt sind erforderlich; keine Zugangsdaten in der URL')
     entered_domains = str(f.get('domains', '')).strip().lower()
     domains = entered_domains or u.hostname
-    provider = release_provider(url) if release_repository(url) else None
+    pid = str(f.get('id', '')) or uid()
+    existing=one('SELECT * FROM projects WHERE id=?',(pid,))
+    previous_input = browser_mode.get(existing) if existing else {**browser_mode.DEFAULT, 'flow':'prompt'}
+    flow = str(f.get('browser_flow',previous_input.get('flow','')))
+    if flow == 'previous':
+        flow = previous_input.get('flow', '') if existing and url == existing['url'] else 'prompt'
+    provider = release_provider(url) if flow != 'prompt' and release_repository(url) else None
     if not entered_domains and provider and provider.api_host != u.hostname:
         domains += ', ' + provider.api_host
     domain_list = [x.strip() for x in domains.split(',')]
@@ -665,18 +669,20 @@ async def save_project(request: Request):
         raise HTTPException(400, 'Erlaubte Domains als genaue Hostnamen angeben, einschließlich Start-URL-Hostname')
     if provider and provider.api_host not in domain_list:
         raise HTTPException(400, f'Für {provider.name}-Releases bitte auch {provider.api_host} als Hostname erlauben.')
-    pid = str(f.get('id', '')) or uid()
     enabled = int(f.get('enabled') == 'on')
-    existing=one('SELECT * FROM projects WHERE id=?',(pid,))
     try:
         crawl_profile = str(f.get('crawl_profile',site_safety.profile(pid) if existing else 'gentle'))
         if crawl_profile not in site_safety.PROFILES:
             raise ValueError('Bitte ein gültiges Prüftempo wählen.')
-        previous_input = browser_mode.get(existing) if existing else browser_mode.DEFAULT
         input_config=browser_mode.validate({'mode':str(f.get('browser_mode',previous_input['mode'])),
                                             'entry_url':str(f.get('browser_entry_url',previous_input['entry_url'])),
-                                            'flow':str(f.get('browser_flow',previous_input.get('flow','')))},
+                                            'flow':flow},
                                            {'domains':domains,'url':url})
+        if flow == 'prompt':
+            engine.validate_prompt_source(prompt, {'domains':domains, 'url':url})
+        if flow == 'prompt' and (engine.direct_source(url,flow,prompt) or engine.catalog_table.settings(prompt, {'url':url})):
+            if input_config['mode'] != 'standard' or (existing and navigation_macros.active(existing)):
+                raise ValueError('Für diese strukturierte Quelle den Standardmodus wählen und ein aktives Browser-Makro deaktivieren.')
         use_global = int(f.get('use_global_schedule') == 'on') if 'schedule_mode' in f or 'use_global_schedule' in f else int(existing.get('use_global_schedule', 0) if existing else 0)
         saved_schedule = existing.get('schedule_config', '{}') if existing else '{}'
         if use_global:
@@ -711,7 +717,7 @@ async def save_project(request: Request):
             c.execute('INSERT INTO projects(id,name,url,prompt,domains,cron,enabled,next_due,created,color,tags,use_global_schedule,schedule_config) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)', (pid, name, url, prompt, domains, cron, enabled, due, now(), color, stored_tags, use_global, saved_schedule))
         if 'document_analysis' in f:
             c.execute('UPDATE projects SET document_analysis=? WHERE id=?',(int(f['document_analysis']=='1'),pid))
-        if engine.dke_standards.matches(url):
+        if flow != 'prompt' and engine.dke_standards.matches(url):
             default = (existing['dke_vde_only'] if existing and engine.dke_standards.matches(existing['url'])
                        else int(engine.dke_standards.default_vde_filter(name, url)))
             selected = str(f.get('dke_vde_only', default))
@@ -787,22 +793,45 @@ async def delete_tag(tid: str, request: Request):
     except ValueError as error: raise HTTPException(400, str(error))
     return redirect('/tags','tag_deleted')
 
+def requested_schedule(form):
+    try: return scheduling.from_form(form)
+    except ValueError as error: raise HTTPException(400,str(error))
+
+
+@app.post('/settings/schedule/preview')
+async def preview_global_schedule(request: Request):
+    selected = requested_schedule(await request.form())
+    with db() as c:
+        impact = scheduling.overwrite_preview(c, selected)
+    return HTMLResponse(env.get_template('schedule_impact.html').render(impact=impact),
+                        headers={'X-Schedule-Review': impact['token'], 'Cache-Control': 'no-store'})
+
+
 @app.post('/settings/schedule')
 async def save_global_schedule(request: Request):
     f = await request.form()
-    try: selected = scheduling.from_form(f)
-    except ValueError as error: raise HTTPException(400,str(error))
-    previous = CONFIG.read_bytes() if CONFIG.exists() else None
-    s = persisted_settings(); s['global_schedule'] = selected
+    selected = requested_schedule(f)
+    apply_all = f.get('apply_all') == 'on'
+    written = False
     try:
         with db() as c:
             c.execute('BEGIN IMMEDIATE')
-            save_json(CONFIG,s)
-            if f.get('apply_all') == 'on': c.execute('UPDATE projects SET use_global_schedule=1')
+            if apply_all:
+                impact = scheduling.overwrite_preview(c, selected)
+                if f.get('schedule_review') != impact['token']:
+                    return render(request, 'schedule_review', selected=selected, impact=impact,
+                                  changed=bool(f.get('schedule_review')))
+                c.execute('UPDATE projects SET use_global_schedule=1 WHERE use_global_schedule=0')
             c.execute('UPDATE projects SET next_due=? WHERE use_global_schedule=1',(scheduling.next_for(selected),))
+            previous = CONFIG.read_bytes() if CONFIG.exists() else None
+            config = persisted_settings()
+            config['global_schedule'] = selected
+            save_json(CONFIG, config)
+            written = True
     except Exception:
-        if previous is None: CONFIG.unlink(missing_ok=True)
-        else: save_json(CONFIG,json.loads(previous))
+        if written:
+            if previous is None: CONFIG.unlink(missing_ok=True)
+            else: save_json(CONFIG,json.loads(previous))
         raise
     return redirect('/settings','schedule_saved')
 
@@ -816,12 +845,14 @@ async def detail(pid: str, request: Request):
         if latest and latest['status']=='success' and p['dke_vde_only'] and dke_standards.matches(p['url']):
             snapshot = connection.execute("""SELECT text FROM snapshots WHERE project_id=? AND run_id=?
                 AND kind='page' AND substr(text,1,?)=? LIMIT 1""",(pid,latest['id'],len(dke_standards.INDEX),dke_standards.INDEX)).fetchone()
-            latest['summary'],_ = dke_standards.filtered_report(connection,latest,snapshot)
+            if snapshot and not dke_standards.has_project_layout(snapshot):
+                latest['summary'],_ = dke_standards.filtered_report(connection,latest,snapshot)
     findings = finding_entries(p['pending_changes'])
     p['finding_groups'],p['finding_label'] = project_results.group_findings(findings,latest,localtime)
     if p['dke_vde_only'] and dke_standards.matches(p['url']):
         for group in p['finding_groups'].values():
-            group['sections'] = dke_sections((f['publication'], f) for f in group['entries'])
+            if all(f['publication'] and not f.get('project_layout') for f in group['entries']):
+                group['sections'] = dke_sections((f['publication'], f) for f in group['entries'])
     p['notice_changes'] = [change for change in p['pending_changes'] if change['priority']!='attention']
     p['last_finding'],p['follow_up'] = project_results.follow_up(runs)
     p['coverage_gaps']=email_reports.days_without_success(runs,datetime.now(TZ).date()-timedelta(days=6))
@@ -912,9 +943,9 @@ async def run_detail(rid: str, request: Request):
     events = rows('SELECT * FROM events WHERE run_id=? ORDER BY id', (rid,))
     if r['dke_vde_only'] and dke_standards.matches(r['project_url']) and r['status']=='success':
         snapshot = next((s for s in snapshots if s['text'].startswith(dke_standards.INDEX)), None)
-        with db() as connection:
-            r['summary'], publications = dke_standards.filtered_report(connection,r,snapshot)
-        if snapshot:
+        if snapshot and not dke_standards.has_project_layout(snapshot):
+            with db() as connection:
+                r['summary'], publications = dke_standards.filtered_report(connection,r,snapshot)
             snapshot['vde_designations'] = [item['number'] + ':' + item['edition'] for item in publications]
             for event in events:
                 if event['message'].startswith('DKE-Monat:'):
@@ -930,7 +961,7 @@ async def run_detail(rid: str, request: Request):
         change['run_summary']=r['summary']
     findings=finding_entries(changes,r['finished']) if r.get('finished') and r['status'] in ('success','partial') else []
     sections = (dke_sections((f['publication'], f) for f in findings)
-                if r['dke_vde_only'] and dke_standards.matches(r['project_url']) else None)
+                if r['dke_vde_only'] and dke_standards.matches(r['project_url']) and all(f['publication'] and not f.get('project_layout') for f in findings) else None)
     return render(request, 'run', run=r, linked_copy=linked_copy, finding_sections=sections, snapshots=snapshots, changes=changes, findings=findings, events=events, evidence_available=bool(evidence),coverage=evidence.get('coverage',{}),article_catalog=evidence.get('article_catalog',[]))
 
 @app.get('/artifacts/{path:path}')
@@ -1104,13 +1135,18 @@ async def browser_help(request: Request, macro_project: str | None = None):
     return render(request, 'browser', macro_projects=rows('SELECT id,name FROM projects ORDER BY name'))
 
 
+def macro_available(p):
+    flow = p['browser_input'].get('flow')
+    return (engine.direct_source(p['url'], flow, p['prompt']) is None
+            and not (flow == 'prompt' and engine.prompt_source.block(p['prompt'], 'katalogtabelle')))
+
+
 def macro_page(request, p, error=''):
     recording = macro_recorder.active
     return render(request, 'macros', project=p, macro_error=error,
                   macro_state=navigation_macros.get(p), macro_draft=macro_recorder.draft_for(p['id']),
                   recording=recording if recording and recording.project['id'] == p['id'] else None,
-                  macro_supported=not (release_repository(p['url']) or engine.dke_standards.matches(p['url'])
-                                       or engine.obsidian_changelog.matches(p['url'])))
+                  macro_supported=macro_available(p))
 
 
 @app.get('/projects/{pid}/macros')
@@ -1125,7 +1161,7 @@ async def change_project_macros(pid: str, request: Request):
     action = form.get('action')
     try:
         if action == 'start':
-            if release_repository(p['url']) or engine.dke_standards.matches(p['url']) or engine.obsidian_changelog.matches(p['url']):
+            if not macro_available(p):
                 raise ValueError('Diese Quelle verwendet einen direkten Datenabruf.')
             await macro_recorder.start(p, engine.BROWSER_CDP_URL, engine.BUSY)
         elif action in ('stop', 'cancel'):
@@ -1328,7 +1364,7 @@ async def save_omlx(request: Request):
 
 @app.post('/settings/models')
 async def models():
-    model_catalog.start(engine.discover_models, engine.probe_model, force=True)
+    model_catalog.start(engine.discover_models, engine.probe_model)
     return RedirectResponse('/settings#ki', 303)
 
 

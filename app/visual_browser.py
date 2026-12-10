@@ -382,8 +382,9 @@ async def collection_structure(page, date_label):
     return result
 
 
-def agent_options():
+def agent_options(prompt=None):
     from agent_driver import TOOLS, AGENT_PROMPT, tool
+    base_prompt = prompt or AGENT_PROMPT
     tools=[t for t in TOOLS if t['function']['name'] not in ('expand_section','open_section','scan_collection')]
     tools.append(tool('scan_collection','Read the visible dated collection using the actually observed cards and scroll area. Supply only the exact selected navigation label and visible date label. The controller discovers structure; do not invent CSS selectors. Stops at current-year boundary.',
                       {'filter_label':{'type':'string'},'date_label':{'type':'string'}},['filter_label','date_label']))
@@ -392,7 +393,7 @@ def agent_options():
              {'x':{'type':'number'},'y':{'type':'number'},'label':{'type':'string'}},['label']),
         tool('visual_scroll','Scroll the visible area under screenshot coordinates using the real mouse wheel.',
              {'x':{'type':'number'},'y':{'type':'number'},'direction':{'type':'string','enum':['up','down']}},['x','y','direction'])]
-    prompt=AGENT_PROMPT+'''\nVISUELLER BEDIENMODUS: Du siehst den aktuellen Brave-Viewport. Bediene Navigation und Hinweisfenster bevorzugt mit visual_click anhand der Bildkoordinaten und der exakten sichtbaren Beschriftung. Die Koordinaten sind Pixel des gelieferten Bildes, nicht auf 1000 normiert. Klicke nur ein Ziel pro Runde und prüfe danach das Ergebnis. activate_navigation und dismiss_notice benutzen hier ebenfalls die echte Maus. Formulare und Zugangsdaten bedient ausschließlich der lokale Anmeldecontroller. Keine Käufe oder Kontoeinstellungen. Vorhandene Sitzungen und normale Seitenweiterleitungen bleiben bestehen. scan_collection liest belegte Einträge und scrollt ebenfalls mit dem Mausrad. Verwende es erst nach visuell bestätigter Auswahl des verlangten Filters. expand_section und open_section stehen hier nicht zur Verfügung; verwende sichtbare Knöpfe.\n'''
+    prompt=base_prompt+'''\nVISUELLER BEDIENMODUS: Du siehst den aktuellen Brave-Viewport. Bediene Navigation und Hinweisfenster bevorzugt mit visual_click anhand der Bildkoordinaten und der exakten sichtbaren Beschriftung. Die Koordinaten sind Pixel des gelieferten Bildes, nicht auf 1000 normiert. Klicke nur ein Ziel pro Runde und prüfe danach das Ergebnis. activate_navigation und dismiss_notice benutzen hier ebenfalls die echte Maus. Formulare und Zugangsdaten bedient ausschließlich der lokale Anmeldecontroller. Keine Käufe oder Kontoeinstellungen. Vorhandene Sitzungen und normale Seitenweiterleitungen bleiben bestehen. scan_collection liest belegte Einträge und scrollt ebenfalls mit dem Mausrad. Verwende es erst nach visuell bestätigter Auswahl des verlangten Filters. expand_section und open_section stehen hier nicht zur Verfügung; verwende sichtbare Knöpfe.\n'''
     prompt+='\nBei lesbarer Beschriftung visual_click nur mit label aufrufen, ohne x/y. Der Controller bestimmt die tatsächliche Mitte des sichtbaren Knopfs; nicht raten. Deine Auswahl stammt aus dem Bild, der Klick erfolgt über die echte Maus.\n'
     prompt+='\nscan_collection benötigt in diesem Modus ausschließlich filter_label und date_label aus der sichtbaren Seite. Karten, Titel und Scrollbereich bestimmt der Controller aus dem tatsächlich geladenen Dokument. Keine CSS-Selektoren raten.\n'
     return {'tools':tools,'prompt':prompt}

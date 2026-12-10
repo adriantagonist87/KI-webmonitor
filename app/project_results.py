@@ -39,14 +39,24 @@ def _index_results(connection, pid):
     # Dedicated controllers use a typed page index and compare only earlier successful
     # captures of the same URL and type. Walk the compact index headers once per project.
     prefixes = (vds_category.INDEX, github_releases.INDEX, obsidian_changelog.INDEX, dke_standards.INDEX)
-    headers = connection.execute("""SELECT s.run_id,s.url,substr(s.text,1,instr(substr(s.text,1,?),':')) AS prefix
+    headers = connection.execute("""SELECT s.run_id,s.url,substr(s.text,1,instr(substr(s.text,1,?),':')) AS prefix,
+        CASE WHEN substr(s.text,1,?)=? AND json_valid(substr(s.text,?))
+             THEN json_extract(substr(s.text,?), '$.source_scope') END AS source_scope
         FROM snapshots s JOIN runs r ON r.id=s.run_id
         WHERE s.project_id=? AND s.kind='page' AND r.status='success' AND prefix IN (?,?,?,?)
-        ORDER BY s.captured,s.rowid""", (max(map(len,prefixes)),pid,*prefixes))
+        ORDER BY s.captured,s.rowid""", (max(map(len,prefixes)), len(github_releases.INDEX), github_releases.INDEX,
+                                         len(github_releases.INDEX)+1, len(github_releases.INDEX)+1, pid, *prefixes))
+    # New declarative readers namespace incompatible configurations by a fixed-length digest.
+    scoped = ('atom-v1:', 'catalog-table-v1:', 'edition-tables-v1:')
+    extra = connection.execute("""SELECT s.run_id,s.url,substr(s.text,1,instr(s.text,':')+65) AS prefix,
+        '' AS source_scope FROM snapshots s JOIN runs r ON r.id=s.run_id
+        WHERE s.project_id=? AND s.kind='page' AND r.status='success'
+        AND substr(s.text,1,instr(s.text,':')) IN (?,?,?) ORDER BY s.captured,s.rowid""",(pid,*scoped))
     previous = {}
     results = {}
-    for row in headers:
-        key = (row['url'],row['prefix'])
+    from itertools import chain
+    for row in chain(headers, extra):
+        key = (row['url'],row['prefix'],row['source_scope'] or '')
         rid = row['run_id']
         if previous.get(key) != rid:
             results[rid] = 'quiet' if key in previous else 'baseline'

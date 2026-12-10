@@ -9,6 +9,7 @@ from bs4 import BeautifulSoup
 import httpx
 
 from dke_numbers import DRAFT, SERIES, selected_type
+import prompt_layout
 import retry_jobs
 import site_safety
 import store
@@ -33,6 +34,8 @@ PRESTANDARD = re.compile(r'\bVDE\s+V\s+(?=[0-9])', re.IGNORECASE)
 # Only fixed application constants appear in this SQL expression.
 VISIBLE_CHANGES = f"""(SELECT change.* FROM changes AS change JOIN projects AS owner ON owner.id=change.project_id
     WHERE owner.dke_vde_only=0 OR owner.url NOT IN ('{SOURCE}','{ORIGIN + PAGE_PATH}')
+       OR json_extract(change.evidence,'$.project_layout') = 1
+       OR change.kind NOT IN ('{CHANGE_KIND}','{PRESTANDARD_KIND}')
        OR (change.kind IN ('{CHANGE_KIND}','{PRESTANDARD_KIND}')
            AND dke_publication_type(json_extract(change.evidence,'$.publication.number'),
                                     json_extract(change.evidence,'$.publication.document_type')) IS NOT NULL))"""
@@ -209,6 +212,15 @@ def selected_publications(records):
     return selected
 
 
+def has_project_layout(snapshot):
+    if snapshot and snapshot['text'].startswith(INDEX):
+        try:
+            return json.loads(snapshot['text'][len(INDEX):]).get('project_layout') is True
+        except (ValueError, AttributeError):
+            pass
+    return False
+
+
 def filtered_report(connection, run, snapshot):
     """Project a saved DKE index into the current filter without changing the historical evidence."""
     unavailable = 'Für diese archivierte Prüfung ist keine belegte VDE-Monatsliste verfügbar.'
@@ -241,7 +253,7 @@ def filtered_report(connection, run, snapshot):
         return unavailable, []
 
 
-def record_run(project, rid, month, tables):
+def record_run(project, rid, month, tables, index=INDEX, layout=None):
     vde_only = project['dke_vde_only']
     if vde_only:
         tables = {period: selected_publications(records) for period, records in tables.items()}
@@ -256,13 +268,13 @@ def record_run(project, rid, month, tables):
         prior = connection.execute('''SELECT s.id,s.text FROM snapshots s JOIN runs r ON r.id=s.run_id
             WHERE s.project_id=? AND s.url=? AND s.kind='page' AND r.status='success'
             AND substr(s.text,1,?)=? ORDER BY s.captured DESC,s.rowid DESC LIMIT 1''',
-            (project['id'], url, len(INDEX), INDEX)).fetchone()
-        previous = json.loads(prior['text'][len(INDEX):]) if prior else {}
+            (project['id'], url, len(index), index)).fetchone()
+        previous = json.loads(prior['text'][len(index):]) if prior else {}
         seen = set(previous.get('seen', []))
         since = previous.get('baseline_month', month)
         added = []
-        archive = INDEX + json.dumps({
-            'month': month, 'monthly_keys': list(monthly), 'baseline': prior is None,
+        archive = index + json.dumps({
+            'month': month, **({'project_layout':True} if layout is not None else {}), 'monthly_keys': list(monthly), 'baseline': prior is None,
             'baseline_month': since, 'seen': sorted(seen | observed.keys()),
             'counts': counts, 'future_excluded': future,
             'publications': [observed[key] for key in sorted(observed)],
@@ -277,16 +289,24 @@ def record_run(project, rid, month, tables):
                     continue
                 kind = PRESTANDARD_KIND if record['document_type'] == 'Vornorm' else CHANGE_KIND
                 heading = f"{record['document_type']} · {record['number']}:{record['edition']} · {record['title']}"
-                evidence = {'publication': record, 'links_added': [record['url']],
+                evidence = {**({'project_layout':True} if layout is not None else {}), 'publication': record, 'links_added': [record['url']],
                             'ai_assessment': {'relevance': 'relevant', 'summary': heading,
                                               'reason': 'Neu in der DKE-Kategorie „Norm“: ' + heading}}
                 result = connection.execute('''INSERT INTO changes VALUES(?,?,?,?,?,?,?,?,?,?)
                     ON CONFLICT(project_id,fingerprint) DO NOTHING''',
                     (store.uid(), project['id'], rid, record['url'], kind, stamp, prior['id'], sid,
-                     json.dumps(evidence, ensure_ascii=False), store.digest(INDEX + key)))
+                     json.dumps(evidence, ensure_ascii=False), store.digest(index + key)))
                 if result.rowcount:
                     added.append(record)
         summary = format_summary(month, list(monthly.values()), added, prior is None, vde_only)
+        if layout is not None:
+            groups = []
+            for kind, plural in [('Norm','Normen'), ('Vornorm','Vornormen')]:
+                entries = [r for r in monthly.values() if r['document_type'] == kind]
+                groups.append(dict(name=plural, neu=[r for r in added if r['document_type']==kind],
+                                   anzahl=len(entries), bestand=entries))
+            summary = prompt_layout.render(layout, dict(monat=month, anzahl=len(monthly), aenderungen=added,
+                    unveraendert=bool(prior and not added), erststand=not prior, gruppen=groups))
         if not retry_jobs.finish_run(rid, 'success', summary=summary, finished=stamp, connection=connection):
             raise RuntimeError('DKE-Prüfung wurde bereits beendet.')
     prefix = 'DKE-Nummernfilter · Monat' if vde_only else 'DKE-Monat'

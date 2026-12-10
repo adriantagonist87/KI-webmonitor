@@ -125,7 +125,7 @@ class SiteAccessTests(unittest.TestCase):
         self.assertEqual(response.status_code, 403)
         self.post()
         page = BeautifulSoup(self.client.get('/projects/access-one/access').text, 'html.parser')
-        for name in ('abonummer', 'postcode'):
+        for name in ('username', 'password'):
             field = page.select_one('input[name=' + name + ']')
             self.assertEqual(field['type'], 'password')
             self.assertEqual(field['autocomplete'], 'off')
@@ -168,6 +168,28 @@ class SiteAccessTests(unittest.TestCase):
         self.assertIsNotNone(page.select_one('a[href="/projects/access-one/access"]'))
         page = BeautifulSoup(self.client.get('/projects/other/edit').text, 'html.parser')
         self.assertIsNotNone(page.select_one('a[href="/projects/other/access"]'))
+
+    def test_11_editing_existing_access_via_common_form_preserves_private_values(self):
+        self.post()
+        def common_form():
+            soup = BeautifulSoup(self.client.get('/projects/access-one/access').text,'html.parser')
+            form = soup.select_one('[data-site-access-form]')
+            return {field['name']:field.get('value','') for field in form.select('input[name]')
+                    if field.get('type') != 'checkbox' or field.has_attr('checked')}
+        fields = common_form()
+        self.assertEqual(fields['provider'], 'generic_form')
+        self.assertFalse(fields['username'] or fields['password'])
+        self.assertNotIn('abonummer',fields)
+        fields['enabled']='on'
+        response = self.client.post('/projects/access-one/access', data=fields)
+        self.assertEqual(response.status_code,200)
+        self.assertEqual(site_access.get_secret('access-one')['abonummer'], NUMBER)
+        fields['form_selector'] = 'form#new-login'
+        self.assertEqual(self.client.post('/projects/access-one/access', data=fields).status_code,200)
+        record=site_access.get_secret('access-one')
+        self.assertEqual((record['username'],record['password']),(NUMBER,POSTCODE))
+        self.assertEqual(record['provider'],'generic_form')
+        self.assertNotIn(NUMBER,str(common_form()))
 
 
 if __name__ == '__main__':

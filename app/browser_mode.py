@@ -24,10 +24,10 @@ def validate(value, project):
             raise ValueError('Browser-Startadresse: HTTPS und ein erlaubter Hostname, ohne Zugangsdaten oder URL-Parameter.')
     result = {'mode': value['mode'], 'entry_url': entry}
     flow = value.get('flow', '')
-    if flow not in ('', 'vde_norms'):
+    if flow not in ('', 'prompt', 'vde_norms'):
         raise ValueError('Ungültiger Browserablauf.')
     if flow:
-        if value['mode'] == 'standard' or not vde_norms.matches(project.get('url')):
+        if flow == 'vde_norms' and (value['mode'] == 'standard' or not vde_norms.matches(project.get('url'))):
             raise ValueError('Der VDE-Ablauf benötigt die NormenBibliothek und einen visuellen Browsermodus.')
         result['flow'] = flow
     return result
@@ -41,7 +41,7 @@ def get(project, connection=None):
     if mode_key in saved:
         try:
             value = validate(json.loads(saved[mode_key]), project)
-            if flow_key in saved and vde_norms.matches(project.get('url')) and value['mode'] != 'standard':
+            if saved.get(flow_key) == 'prompt' or (flow_key in saved and vde_norms.matches(project.get('url')) and value['mode'] != 'standard'):
                 value = validate({**value, 'flow': saved[flow_key]}, project)
             return value
         except (ValueError, TypeError, KeyError): pass

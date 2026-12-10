@@ -142,6 +142,36 @@ class FrontendInteractions(unittest.IsolatedAsyncioTestCase):
     async def open(self, path='/'):
         await self.page.goto(ORIGIN + path, wait_until='networkidle')
 
+    async def test_global_schedule_reviews_individual_projects_before_saving(self):
+        async def preview(route):
+            html = self.env.get_template('schedule_impact.html').render(impact={
+                'target':'Freitag, 08:45 Uhr', 'projects':[{'name':'Monatsprojekt','current':'Monatlich am 5., 08:45 Uhr','paused':False}]})
+            await route.fulfill(content_type='text/html', body=html, headers={'X-Schedule-Review':'verified'})
+        await self.page.route('**/settings/schedule/preview', preview)
+        await self.open('/settings')
+        box = self.page.get_by_label('Für alle bestehenden Projekte übernehmen')
+        dialog = self.page.get_by_role('dialog', name='Individuelle Projektzeiten prüfen')
+        for choice in ('Abbrechen', 'Individuelle Projektzeiten beibehalten', 'Projektzeiten überschreiben'):
+            await box.check()
+            await expect(dialog).to_contain_text('Monatsprojekt')
+            await expect(dialog).to_contain_text('Monatlich am 5., 08:45 Uhr')
+            await dialog.get_by_role('button', name=choice, exact=True).click()
+            await expect(dialog).not_to_be_visible()
+            self.assertEqual(await box.is_checked(), choice == 'Projektzeiten überschreiben')
+            self.assertEqual(self.posts, [])
+        await self.page.locator('#global-schedule-weekday').select_option('4')
+        await self.page.get_by_role('button', name='Zeitplan speichern').click()
+        await expect(dialog).to_be_visible()
+        await self.page.keyboard.press('Escape')
+        await expect(box).not_to_be_checked()
+        self.assertEqual(self.posts, [])
+        await box.check()
+        await dialog.get_by_role('button', name='Projektzeiten überschreiben', exact=True).click()
+        await self.page.get_by_role('button', name='Zeitplan speichern').click()
+        await self.page.wait_for_url('**/settings/schedule')
+        fields = parse_qs(self.posts[-1]['data'])
+        self.assertEqual((fields['apply_all'], fields['schedule_review']), (['on'], ['verified']))
+
     async def test_project_filters_survive_browser_back_and_expire_after_ten_minutes(self):
         alpha = project()
         alpha['attention_count'] = 1
@@ -399,22 +429,16 @@ class FrontendInteractions(unittest.IsolatedAsyncioTestCase):
         matrix = await button.evaluate('e => getComputedStyle(e).transform')
         self.assertAlmostEqual(float(re.findall(r'-?[0-9.]+', matrix)[0]), 1.08, delta=.005)
 
-    async def test_07_access_provider_hides_and_excludes_the_other_providers_fields(self):
+    async def test_07_access_form_has_shared_fields_and_never_redisplays_secrets(self):
         await self.open('/projects/alpha/access')
         form = self.page.locator('[data-site-access-form]')
-        generic = form.locator('[data-access-fields=generic_form]')
-        specific = form.locator('[data-access-fields=elektro_subscription]')
-        self.assertFalse(await generic.is_visible())
-        self.assertTrue(await generic.evaluate('e => e.disabled'))
-        await form.locator('[name=abonummer]').fill('123456789')
-        await form.locator('[name=postcode]').fill('12345')
-        await form.locator('[data-access-provider]').select_option('generic_form')
-        self.assertTrue(await generic.is_visible())
-        self.assertFalse(await specific.is_visible())
+        for key in ('username','password'):
+            field = form.locator(f'input[name={key}]')
+            self.assertTrue(await field.is_visible())
+            self.assertEqual(await field.input_value(), '')
         data = await form.evaluate('f => [...new FormData(f).entries()]')
+        self.assertIn(['provider', 'generic_form'], data)
         self.assertFalse(any(key in ('abonummer', 'postcode') for key, value in data))
-        self.assertTrue(any(key == 'username' for key, value in data))
-
 
     async def test_08_color_dice_contrast_and_no_accidental_submit(self):
         await self.open('/tags')

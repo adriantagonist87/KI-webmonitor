@@ -6,6 +6,7 @@ import re
 
 from playwright.async_api import TimeoutError as BrowserTimeout
 from readonly_graphql import is_vds_category_read
+import prompt_layout
 import retry_jobs
 import site_safety
 import store
@@ -98,15 +99,15 @@ async def monitor(page, project, rid):
     record_run(project, rid, verified_entries(rows, expected))
 
 
-def findings(previous, current):
+def findings(previous, current, withdrawn=WITHDRAWN):
     for url, entry in sorted(current.items()):
         old = previous.get(url)
         if old is None:
             label = 'Neu in der Kategorie'
-            if WITHDRAWN in entry['status']:
+            if withdrawn in entry['status']:
                 label += ' (als zurückgezogen gekennzeichnet)'
             yield url, 'Links geändert', label, entry
-        elif WITHDRAWN in entry['status'] and WITHDRAWN not in old['status']:
+        elif withdrawn in entry['status'] and withdrawn not in old['status']:
             yield url, 'Inhalt geändert', 'Als zurückgezogen gekennzeichnet', entry
         elif entry['number'] != old['number']:
             yield url, 'Inhalt geändert', 'Ausgabe geändert', entry
@@ -114,23 +115,24 @@ def findings(previous, current):
         yield url, 'Links geändert', 'Aus der Kategorie verschwunden', previous[url]
 
 
-def record_run(project, rid, current):
+def record_run(project, rid, current, index=INDEX, withdrawn=WITHDRAWN, layout=None):
     url, pid = project['url'], project['id']
     stamp, sid = store.now(), store.uid()
-    archive = INDEX + json.dumps(current, ensure_ascii=False, sort_keys=True)
+    archive = index + json.dumps(current, ensure_ascii=False, sort_keys=True)
     sha = store.digest(archive)
     with store.db() as connection:
         connection.execute('BEGIN IMMEDIATE')
         prior = connection.execute('''SELECT s.id,s.text FROM snapshots s JOIN runs r ON r.id=s.run_id
             WHERE s.project_id=? AND s.url=? AND s.kind='page' AND r.status='success'
             AND substr(s.text,1,?)=? ORDER BY s.captured DESC,s.rowid DESC LIMIT 1''',
-            (pid, url, len(INDEX), INDEX)).fetchone()
+            (pid, url, len(index), index)).fetchone()
         connection.execute('INSERT INTO snapshots VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
                            (sid,rid,pid,url,'page',stamp,sha,sha,archive,json.dumps(sorted(current)),None,None,None))
         lines = []
+        changes = []
         if prior:
-            previous = json.loads(prior['text'][len(INDEX):])
-            for target, kind, label, entry in findings(previous, current):
+            previous = json.loads(prior['text'][len(index):])
+            for target, kind, label, entry in findings(previous, current, withdrawn):
                 title = f'{entry["number"]} „{entry["title"]}“'
                 summary = f'{label} · {title}'
                 detail = {'publication': entry, 'ai_assessment': {
@@ -142,6 +144,7 @@ def record_run(project, rid, current):
                 connection.execute('INSERT INTO changes VALUES(?,?,?,?,?,?,?,?,?,?)',
                                    (store.uid(),pid,rid,target,kind,stamp,prior['id'],sid,
                                     json.dumps(detail,ensure_ascii=False),fingerprint))
+                changes.append({**entry, 'ereignis':label})
                 lines.append(f'- {label} · <a href="{target}">{escape(title)}</a>')
         intro = f'**{len(current)} Publikationen** in der Kategorie geprüft.'
         if lines:
@@ -150,6 +153,9 @@ def record_run(project, rid, current):
             summary = intro + ' Bestand, Ausgaben und Rückzugskennzeichnungen sind gegenüber der letzten erfolgreichen Prüfung unverändert.'
         else:
             summary = intro + ' Ausgangsstand erfasst.'
+        if layout is not None:
+            summary = prompt_layout.render(layout, dict(anzahl=len(current), erststand=not prior,
+                unveraendert=bool(prior and not changes), aenderungen=changes, bestand=list(current.values())))
         if not retry_jobs.finish_run(rid,'success',summary=summary,finished=stamp,connection=connection):
             raise RuntimeError('VdS-Prüfung wurde bereits beendet.')
-    store.event(rid,f'VdS-Kategorie vollständig erfasst: {len(current)} Publikationen, {len(lines)} Änderungen.')
+    store.event(rid,f'Kategorie vollständig erfasst: {len(current)} Publikationen, {len(lines)} Änderungen.')

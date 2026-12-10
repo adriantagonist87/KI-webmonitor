@@ -7,9 +7,7 @@ Die [Bedienungsanleitung](../README.de.md) beschreibt Dateiprüfung und Konfigur
 Die Anwendung verwendet eine eigene Agentenschleife und Werkzeuge auf Basis
 von Playwright/CDP, einen persistenten Brave-Browser, FastAPI und SQLite.
 Das lokale Modell wird ausschließlich über die konfigurierte oMLX-API
-angesprochen. Skyvern ist nicht installiert. Die installierte Abhängigkeit
-`browser-use` steuert den aktuellen Browserablauf nicht. Ihre Versionsangabe
-bezeichnet keine aktive Nutzung eines fertigen Browser-Use-Workflows.
+angesprochen. Der Playwright-Treiber benötigt im App-Image die Systembibliothek `libatomic1`.
 
 Berichte werden allgemein aus Markdown und bereinigtem HTML dargestellt.
 Es gibt keine eigenen Ergebnislayouts für VDE, IWW oder VdS. Die KI formuliert
